@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 补全车机常见 PATH，防止 SSH 默认环境找不到 sdv/gdv/lv 等工具
+# 补全车机常见 PATH，防止 SSH 默认环境找不到 sdv/gdv/lv/sv 等工具
 export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/tesla/bin:/usr/tesla/UI/bin"
 
-BACKUP_DIR="/var/tmp/webcam_backup"
+# 默认无损 bind 挂载目录（与 /var/car-menu/ 体系兼容，支持与其他补丁叠加共存）
+PATCH_DIR="${PATCH_DIR:-/var/car-menu}"
+BACKUP_DIR="${BACKUP_DIR:-/var/tmp/webcam_backup}"
+
 GUI_LIB="/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0"
 VAPI_LIB="/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0"
 
 GUI_OFF_HEX="0x3736ba0"
 VAPI_OFF_HEX="0x6ed0c0"
 SRV_OFF_HEX="0xb7f2e0"
+
+# 可选：指定期望的原厂前 5 字节（小写空格分隔，如 "41 54 55 53 48"）以做严格匹配
+EXPECTED_ORIG_B5="${EXPECTED_ORIG_B5:-}"
 
 PATCH_HEX="b0 01 c3 90 90"
 # 八进制形式兼容所有 POSIX/BusyBox printf: b0=260, 01=001, c3=303, 90=220
@@ -20,6 +26,7 @@ FEATURE_NAME="FEATURE_CamViewerServiceEnabled"
 FEATURE_ORIG_FILE="$BACKUP_DIR/${FEATURE_NAME}.orig"
 
 BYTE_ENGINE=""
+OD_HAS_SEEK=0
 
 # 纯 Bash 去除首尾空白和 CR
 trim() {
@@ -30,12 +37,12 @@ trim() {
     printf '%s' "$s"
 }
 
-# 1. 运行环境与工具检查（支持无 Python 自动降级到 dd+od）
+# 1. 运行环境与工具检查（支持无 Python 自动降级到 od -j / dd）
 check_tools() {
     echo "=== 检查系统工具与运行环境 ==="
     local missing_req=0
-    local req_tools=(id mkdir cp mv mount sync grep)
-    local opt_tools=(python3 dd od wc stat sdv gdv lv ldd readelf objdump xxd hexdump pgrep find readlink sv killall)
+    local req_tools=(id mkdir cp mv mount umount sync grep)
+    local opt_tools=(python3 dd od wc stat sha256sum sdv gdv lv ldd readelf objdump xxd hexdump pidof pgrep find readlink sv killall)
 
     echo "[必需基础工具]"
     for t in "${req_tools[@]}"; do
@@ -61,13 +68,22 @@ check_tools() {
         exit 1
     fi
 
-    # 选择字节读写引擎：优先 python3，缺失时自动降级为 dd + od
+    # 检测 od 是否支持 -j / -N 快速随机偏移读取
+    if command -v od >/dev/null 2>&1 && od -An -tx1 -j 0 -N 1 /bin/sh >/dev/null 2>&1; then
+        OD_HAS_SEEK=1
+    fi
+
+    # 选择字节读写引擎：优先 python3，缺失时自动降级为 od(-j) + dd
     if command -v python3 >/dev/null 2>&1 && python3 -c 'import os, shutil' >/dev/null 2>&1; then
         BYTE_ENGINE="python3"
         echo "[读写引擎] python3 ($(python3 -c 'import sys; print(sys.version.split()[0])'))"
     elif command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
         BYTE_ENGINE="dd"
-        echo "[读写引擎] dd + od（无 python3 降级模式）"
+        if [[ "$OD_HAS_SEEK" -eq 1 ]]; then
+            echo "[读写引擎] od (-j/-N) + dd（无 python3 快速降级模式）"
+        else
+            echo "[读写引擎] dd + od（无 python3 兼容降级模式）"
+        fi
     else
         echo "错误: 既未检测到可用 python3，也缺少 dd/od，无法读写二进制偏移。" >&2
         exit 1
@@ -99,10 +115,14 @@ with open(path, "rb") as f:
     f.seek(off)
     print(f.read(cnt).hex(" "))
 PYEOF
+    elif [[ "$OD_HAS_SEEK" -eq 1 ]]; then
+        local raw
+        raw="$(od -An -tx1 -j "$offset" -N "$count" "$path" 2>/dev/null)"
+        set -- $raw
+        printf '%s' "$*"
     else
         local raw
         raw="$(dd if="$path" bs=1 skip="$offset" count="$count" 2>/dev/null | od -An -tx1)"
-        # 利用词分割归一为单空格分隔
         set -- $raw
         printf '%s' "$*"
     fi
@@ -125,6 +145,20 @@ PYEOF
     else
         printf "$PATCH_OCT" | dd of="$tmp_path" bs=1 seek="$offset" conv=notrunc 2>/dev/null
     fi
+}
+
+# 纯 Bash 检查路径是否已作为挂载点存在
+is_mounted() {
+    local target="$1"
+    local dev mnt rest
+    if [[ -r /proc/mounts ]]; then
+        while read -r dev mnt rest; do
+            if [[ "$mnt" == "$target" ]]; then
+                return 0
+            fi
+        done < /proc/mounts
+    fi
+    return 1
 }
 
 # 2. 自动定位 QtCarServer
@@ -179,7 +213,9 @@ check_elf_and_libs() {
             echo "中止: 补丁字节 $PATCH_HEX 仅适用于 x86-64 架构！" >&2
             exit 1
         fi
-        echo "  [ELF OK] x86-64 64-bit: $f"
+        local sz
+        sz="$(trim "$(get_file_size "$f")")"
+        echo "  [ELF OK] x86-64 64-bit (${sz} bytes): $f"
     done
 
     if command -v ldd >/dev/null 2>&1; then
@@ -269,34 +305,106 @@ set_feature_flag() {
     fi
 }
 
-# 5. 重启车机 UI
+# 5. 检查运行中进程实际映射的二进制是否与补丁一致
+verify_runtime_maps() {
+    echo ""
+    echo "=== 检查运行中进程内存映射 ==="
+    local pid="" proc_name=""
+    for proc_name in QtCar QtCarServer; do
+        if command -v pidof >/dev/null 2>&1; then
+            pid="$(pidof "$proc_name" 2>/dev/null | { read -r first _ && echo "$first"; } || true)"
+        elif command -v pgrep >/dev/null 2>&1; then
+            pid="$(pgrep -x "$proc_name" 2>/dev/null | { read -r first && echo "$first"; } || true)"
+        fi
+        if [[ -n "$pid" && -r "/proc/$pid/maps" ]]; then
+            echo "  进程 $proc_name (PID=$pid):"
+            local lib_name target_path
+            for lib_name in libQtCarGUI.so.1.0.0 libQtCarVAPI.so.1.0.0; do
+                target_path="/usr/tesla/UI/lib/$lib_name"
+                local range="" mapped_path="" line addr perms off dev inode path
+                while read -r addr perms off dev inode path; do
+                    if [[ "$path" == *"$lib_name"* ]]; then
+                        range="$addr"
+                        mapped_path="$path"
+                        break
+                    fi
+                done < "/proc/$pid/maps"
+
+                if [[ -n "$range" ]]; then
+                    if command -v sha256sum >/dev/null 2>&1 && [[ -r "/proc/$pid/map_files/$range" ]]; then
+                        local h_disk h_mem
+                        h_disk="$(sha256sum "$target_path" 2>/dev/null | { read -r h _ && echo "$h"; } || true)"
+                        h_mem="$(sha256sum "/proc/$pid/map_files/$range" 2>/dev/null | { read -r h _ && echo "$h"; } || true)"
+                        if [[ -n "$h_disk" && "$h_disk" == "$h_mem" ]]; then
+                            echo "    [映射一致] $lib_name (SHA256 匹配当前磁盘/挂载文件)"
+                        else
+                            echo "    [映射陈旧] $lib_name (进程仍在使用旧版本，请执行 restart-ui)"
+                        fi
+                    else
+                        echo "    [已映射] $lib_name -> $mapped_path"
+                    fi
+                fi
+            done
+        fi
+    done
+}
+
+# 6. 重启车机 UI 与 VAPI 相关服务（覆盖 qtcar 与 qtcar-vehicle）
 restart_ui() {
-    echo "=== 尝试重启车机 UI ==="
+    echo "=== 尝试重启车机 UI 与 VAPI 服务 ==="
+    local restarted=()
+
     if command -v sv >/dev/null 2>&1; then
         local svc_dir svc svc_name
+        local candidates=()
         for svc_dir in /etc/service /service; do
-            if [[ -d "$svc_dir" ]]; then
-                for svc in "$svc_dir"/*; do
-                    [[ -e "$svc" ]] || continue
-                    svc_name="${svc##*/}"
-                    case "$svc_name" in
-                        *qtcar*|*QtCar*|*carserver*|*CarServer*|*ui*)
-                            echo "检测到 runit 服务: $svc"
-                            read -r -p "执行 sv restart $svc ? [y/N] " ans
-                            if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
-                                sv restart "$svc"
-                                echo "已触发重启: $svc"
-                                return 0
-                            fi
-                            ;;
-                    esac
-                done
-            fi
+            [[ -d "$svc_dir" ]] || continue
+            # 优先精确匹配常见服务名，再匹配其他 *qtcar* / *carserver*
+            for svc_name in qtcar qtcar-vehicle; do
+                if [[ -e "$svc_dir/$svc_name" ]]; then
+                    candidates+=("$svc_dir/$svc_name")
+                fi
+            done
+            for svc in "$svc_dir"/*; do
+                [[ -e "$svc" ]] || continue
+                svc_name="${svc##*/}"
+                [[ "$svc_name" == "qtcar" || "$svc_name" == "qtcar-vehicle" ]] && continue
+                case "$svc_name" in
+                    *qtcar*|*QtCar*|*carserver*|*CarServer*)
+                        candidates+=("$svc")
+                        ;;
+                esac
+            done
         done
+
+        if [[ "${#candidates[@]}" -gt 0 ]]; then
+            echo "检测到以下 runit 服务:"
+            for svc in "${candidates[@]}"; do
+                echo "  - $svc"
+            done
+            for svc in "${candidates[@]}"; do
+                read -r -p "执行 sv restart $svc ? [Y/n] " ans
+                if [[ -z "$ans" || "$ans" == "y" || "$ans" == "Y" ]]; then
+                    sv restart "$svc"
+                    restarted+=("$svc")
+                    echo "  已触发重启: $svc"
+                fi
+            done
+
+            if [[ "${#restarted[@]}" -gt 0 ]]; then
+                echo "等待 5 秒确认服务状态..."
+                sleep 5
+                for svc in "${restarted[@]}"; do
+                    sv status "$svc" || true
+                done
+                verify_runtime_maps
+                return 0
+            fi
+        fi
     fi
 
     if command -v killall >/dev/null 2>&1; then
-        echo "未匹配到 runit UI 服务，可通过结束 QtCarServer 让系统自动拉起。"
+        echo "未重启 runit 服务，可通过结束 QtCarServer 让系统自动拉起。"
         read -r -p "执行 killall QtCarServer ? [y/N] " ans
         if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
             killall QtCarServer || true
@@ -309,12 +417,14 @@ restart_ui() {
 }
 
 usage() {
-    echo "用法: $0 {check|patch|enable-feature|restore|restart-ui}"
-    echo "  check          - 检查工具/运行库/ELF架构、只读核对三处原字节，并读取 $FEATURE_NAME 状态"
-    echo "  patch          - 先只读校验并确认，再挂载可写、备份、写入补丁 ($PATCH_HEX)，并经 sdv 设为 true 回读校验"
+    echo "用法: $0 {check|status|patch|patch-rw|enable-feature|restore|restart-ui}"
+    echo "  check          - 只读检查环境/运行库/ELF架构、三处原字节一致性，以及 $FEATURE_NAME 状态"
+    echo "  status         - 查看当前 bind 挂载状态、偏移字节、开关状态及进程实际内存映射"
+    echo "  patch          - [推荐/无损] 写入 $PATCH_DIR 副本 + mount --bind 覆盖（不动根分区），并开启 $FEATURE_NAME"
+    echo "  patch-rw       - [持久化覆写] 挂载 / 为可写、备份至 $BACKUP_DIR 并原子替换原文件（重启后仍保留）"
     echo "  enable-feature - 单独经 sdv 将 $FEATURE_NAME 设为 true 并回读校验"
-    echo "  restore        - 从 $BACKUP_DIR 一键还原原文件，并尝试还原 $FEATURE_NAME 原值"
-    echo "  restart-ui     - 自动探测并重启车机 UI 服务"
+    echo "  restore        - 一键卸载 bind 挂载（若曾用 patch-rw 则从 $BACKUP_DIR 还原原文件）并恢复 $FEATURE_NAME"
+    echo "  restart-ui     - 重启 qtcar / qtcar-vehicle 等相关服务并校验进程内存映射"
     exit 1
 }
 
@@ -338,6 +448,10 @@ fi
 
 check_tools
 SRV_BIN="$(find_qtcar_server)"
+
+GUI_PATCH="$PATCH_DIR/libGUI.patch"
+VAPI_PATCH="$PATCH_DIR/libVAPI.patch"
+SRV_PATCH="$PATCH_DIR/QtCarServer.patch"
 
 GUI_OFF_DEC=$((GUI_OFF_HEX))
 VAPI_OFF_DEC=$((VAPI_OFF_HEX))
@@ -363,8 +477,9 @@ inspect_offsets() {
     INSPECT_FIRST_B5=""
     INSPECT_ALL_SAME=1
     INSPECT_ALL_PATCHED=1
+    INSPECT_IS_PADDING=0
 
-    local i size b16 b5 status
+    local i size b16 b5 status mnt_tag
     for i in 0 1 2; do
         size="$(trim "$(get_file_size "${paths[$i]}")")"
         if (( dec_offs[i] + 16 > size )); then
@@ -380,7 +495,12 @@ inspect_offsets() {
             status="未打补丁"
             INSPECT_ALL_PATCHED=0
         fi
-        printf "[%s] %-6s @ %-10s: %s\n" "$status" "${names[$i]}" "${hex_offs[$i]}" "$b16"
+        if is_mounted "${paths[$i]}"; then
+            mnt_tag="[bind]"
+        else
+            mnt_tag="[原件]"
+        fi
+        printf "[%s]%s %-6s @ %-10s: %s\n" "$status" "$mnt_tag" "${names[$i]}" "${hex_offs[$i]}" "$b16"
 
         if [[ -z "$INSPECT_FIRST_B5" ]]; then
             INSPECT_FIRST_B5="$b5"
@@ -388,6 +508,31 @@ inspect_offsets() {
             INSPECT_ALL_SAME=0
         fi
     done
+
+    # 防误判：拒绝明显填充区字节
+    case "$INSPECT_FIRST_B5" in
+        "00 00 00 00 00"|"90 90 90 90 90"|"cc cc cc cc cc"|"ff ff ff ff ff")
+            INSPECT_IS_PADDING=1
+            ;;
+    esac
+}
+
+validate_before_patch() {
+    if [[ "$INSPECT_IS_PADDING" -eq 1 ]]; then
+        echo ""
+        echo "中止: 偏移处为填充字节 ($INSPECT_FIRST_B5)，绝非有效函数入口！未对系统做任何修改。" >&2
+        exit 1
+    fi
+    if [[ "$INSPECT_ALL_SAME" -ne 1 ]]; then
+        echo ""
+        echo "中止: 三个文件原字节不一致，大概率固件版本不匹配，未对系统做任何修改！" >&2
+        exit 1
+    fi
+    if [[ -n "$EXPECTED_ORIG_B5" && "$INSPECT_FIRST_B5" != "$EXPECTED_ORIG_B5" ]]; then
+        echo ""
+        echo "中止: 实际原字节 ($INSPECT_FIRST_B5) 与 EXPECTED_ORIG_B5 ($EXPECTED_ORIG_B5) 不一致！" >&2
+        exit 1
+    fi
 }
 
 case "$MODE" in
@@ -396,9 +541,17 @@ case "$MODE" in
         if [[ "$INSPECT_ALL_PATCHED" -eq 1 ]]; then
             echo ""
             echo "结论: 三个文件均已写入目标补丁 ($PATCH_HEX)。"
+        elif [[ "$INSPECT_IS_PADDING" -eq 1 ]]; then
+            echo ""
+            echo "警告: 偏移处为填充字节 ($INSPECT_FIRST_B5)！请勿打补丁，固件版本不匹配。" >&2
+            exit 2
         elif [[ "$INSPECT_ALL_SAME" -eq 1 ]]; then
             echo ""
             echo "结论: 三个文件前 5 字节完全一致 ($INSPECT_FIRST_B5)，满足补丁前置条件。"
+            if [[ -n "$EXPECTED_ORIG_B5" && "$INSPECT_FIRST_B5" != "$EXPECTED_ORIG_B5" ]]; then
+                echo "警告: 与指定的 EXPECTED_ORIG_B5 ($EXPECTED_ORIG_B5) 不匹配！" >&2
+                exit 2
+            fi
             echo "建议: 仍请先用反汇编确认该偏移确实是 VehicleUtils::hasWebcamLocale() 入口。"
         else
             echo ""
@@ -408,8 +561,94 @@ case "$MODE" in
         check_feature_flag
         ;;
 
+    status)
+        inspect_offsets
+        check_feature_flag
+        verify_runtime_maps
+        ;;
+
     patch)
-        # 先在只读状态下校验原字节并二次确认，避免取消或校验失败时改动挂载/磁盘
+        # 默认推荐模式：不挂载 / 为可写，仅修改 $PATCH_DIR 副本并 mount --bind
+        inspect_offsets
+        if [[ "$INSPECT_ALL_PATCHED" -eq 1 ]]; then
+            echo ""
+            echo "三个目标当前均已生效 ($PATCH_HEX)，跳过二进制写入，检查功能开关..."
+            set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
+            verify_runtime_maps
+            exit 0
+        fi
+        validate_before_patch
+
+        echo ""
+        echo "模式: 无损 mount --bind（不动 /usr 原厂文件，重启/断电后自动还原）"
+        echo "副本目录: $PATCH_DIR（若已有副本则叠加写入，与同目录其他补丁共存）"
+        echo "三处原字节一致: $INSPECT_FIRST_B5 -> 将替换为: $PATCH_HEX"
+        read -r -p "确认继续？输入 yes 确认: " ans
+        if [[ "$ans" != "yes" ]]; then
+            echo "已取消（未对系统做任何修改）。"
+            exit 0
+        fi
+
+        echo ""
+        echo "=== 1. 准备 $PATCH_DIR 副本并写入补丁 ==="
+        mkdir -p "$PATCH_DIR"
+
+        names=("GUI" "VAPI" "Server")
+        paths=("$GUI_LIB" "$VAPI_LIB" "$SRV_BIN")
+        copies=("$GUI_PATCH" "$VAPI_PATCH" "$SRV_PATCH")
+        perms=("644" "644" "755")
+        hex_offs=("$GUI_OFF_HEX" "$VAPI_OFF_HEX" "$SRV_OFF_HEX")
+        dec_offs=("$GUI_OFF_DEC" "$VAPI_OFF_DEC" "$SRV_OFF_DEC")
+
+        for i in 0 1 2; do
+            target="${paths[$i]}"
+            copy="${copies[$i]}"
+            if [[ -f "$copy" ]]; then
+                echo "  [叠加] 保留已有副本并叠加补丁: $copy"
+            else
+                cp -f "$target" "$copy"
+                chmod "${perms[$i]}" "$copy"
+                echo "  [新建] 已复制原件到副本: $copy"
+            fi
+
+            write_patch_bytes "$copy" "${dec_offs[$i]}"
+            verify_copy="$(read_hex_bytes "$copy" "${dec_offs[$i]}" 5)"
+            if [[ "$verify_copy" != "$PATCH_HEX" ]]; then
+                echo "错误: 副本校验失败 ($copy @ ${hex_offs[$i]} = $verify_copy)" >&2
+                exit 1
+            fi
+            printf "  [校验通过] %-6s -> %s @ %s = %s\n" "${names[$i]}" "$copy" "${hex_offs[$i]}" "$verify_copy"
+        done
+
+        echo ""
+        echo "=== 2. 执行 mount --bind 并放开 exec 权限 ==="
+        for i in 0 1 2; do
+            target="${paths[$i]}"
+            copy="${copies[$i]}"
+            umount -l "$target" 2>/dev/null || true
+            mount --bind "$copy" "$target"
+            mount -o remount,bind,exec,nosuid,nodev "$target" 2>/dev/null || true
+
+            verify_live="$(read_hex_bytes "$target" "${dec_offs[$i]}" 5)"
+            if [[ "$verify_live" != "$PATCH_HEX" ]]; then
+                echo "错误: 挂载后校验失败 ($target @ ${hex_offs[$i]} = $verify_live)" >&2
+                exit 1
+            fi
+            printf "  [MOUNT OK] %-6s -> %s (bind -> %s)\n" "${names[$i]}" "$target" "$copy"
+        done
+
+        echo "=== 3. 写入功能开关并回读校验 ==="
+        set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
+
+        sync
+        echo ""
+        echo "=== 全部完成（无损 bind 模式）==="
+        echo "下一步: 运行 $0 restart-ui 使补丁与开关生效。"
+        echo "提示: 重启/断电后 bind 挂载会自动消失；如需重启后仍保留，请自行在开机脚本中重新执行 bind，或使用 patch-rw 模式。"
+        ;;
+
+    patch-rw)
+        # 持久化覆写模式：挂载根分区可写并原子替换原文件
         inspect_offsets
         if [[ "$INSPECT_ALL_PATCHED" -eq 1 ]]; then
             echo ""
@@ -417,19 +656,23 @@ case "$MODE" in
             set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
             exit 0
         fi
-        if [[ "$INSPECT_ALL_SAME" -ne 1 ]]; then
-            echo ""
-            echo "中止: 三个文件原字节不一致，未对系统做任何修改！" >&2
-            exit 1
-        fi
+        validate_before_patch
 
         echo ""
+        echo "警告: patch-rw 将挂载根分区 / 为可写并直接替换 /usr 下的原厂文件！"
         echo "三处原字节一致: $INSPECT_FIRST_B5 -> 将替换为: $PATCH_HEX"
-        read -r -p "确认继续写入补丁并开启 $FEATURE_NAME？输入 yes 确认: " ans
+        read -r -p "确认继续持久化覆写并开启 $FEATURE_NAME？输入 yes 确认: " ans
         if [[ "$ans" != "yes" ]]; then
             echo "已取消（未对系统做任何修改）。"
             exit 0
         fi
+
+        # 若此前有 bind 挂载，先卸载以免覆盖错误对象
+        for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+            if is_mounted "$f"; then
+                umount -l "$f" 2>/dev/null || true
+            fi
+        done
 
         echo ""
         echo "=== 1. 挂载根分区为可写 ==="
@@ -478,36 +721,62 @@ case "$MODE" in
 
         sync
         echo ""
-        echo "=== 全部完成 ==="
+        echo "=== 全部完成（持久化覆写模式）==="
         echo "下一步: 运行 $0 restart-ui 或 reboot 使补丁与开关生效。"
         ;;
 
     restore)
         echo ""
-        echo "=== 从 $BACKUP_DIR 还原原文件 ==="
-        mount -o remount,rw /
+        echo "=== 1. 卸载活跃的 bind 挂载（如有）==="
+        unmounted_any=0
+        for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+            if is_mounted "$f"; then
+                umount -l "$f"
+                echo "  [已卸载 bind] $f"
+                unmounted_any=1
+            fi
+        done
+        if [[ "$unmounted_any" -eq 0 ]]; then
+            echo "  未检测到活跃的 bind 挂载。"
+        fi
+
+        # 仅当存在 patch-rw 备份文件时才挂载根分区可写并还原
+        need_rw_restore=0
         for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
             base="${f##*/}"
-            bak="$BACKUP_DIR/$base"
-            if [[ ! -f "$bak" ]]; then
-                echo "错误: 缺少备份文件 $bak" >&2
-                exit 1
+            if [[ -f "$BACKUP_DIR/$base" ]]; then
+                need_rw_restore=1
+                break
             fi
-            cp -a "$bak" "${f}.restore"
-            mv -f "${f}.restore" "$f"
-            echo "  [已还原] $f"
         done
+
+        if [[ "$need_rw_restore" -eq 1 ]]; then
+            echo ""
+            echo "=== 2. 检测到 $BACKUP_DIR 备份，还原原厂文件 ==="
+            mount -o remount,rw /
+            for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+                base="${f##*/}"
+                bak="$BACKUP_DIR/$base"
+                if [[ -f "$bak" ]]; then
+                    cp -a "$bak" "${f}.restore"
+                    mv -f "${f}.restore" "$f"
+                    echo "  [已还原] $f"
+                fi
+            done
+        fi
 
         if [[ -f "$FEATURE_ORIG_FILE" ]]; then
             orig_raw="$(trim "$(< "$FEATURE_ORIG_FILE")")"
             orig_feat="${orig_raw##* }"
             if [[ -n "$orig_feat" ]]; then
+                echo ""
                 echo "=== 还原功能开关 $FEATURE_NAME -> $orig_feat ==="
                 set_feature_flag "$orig_feat" || true
             fi
         fi
 
         sync
+        echo ""
         echo "还原完成，请运行 $0 restart-ui 或 reboot 生效。"
         ;;
 
