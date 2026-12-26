@@ -11,13 +11,14 @@ SRV_OFF="0xb7f2e0"
 
 PATCH_HEX="b0 01 c3 90 90"
 FEATURE_NAME="FEATURE_CamViewerServiceEnabled"
+FEATURE_ORIG_FILE="$BACKUP_DIR/${FEATURE_NAME}.orig"
 
 # 1. 运行环境与工具检查
 check_tools() {
     echo "=== 检查系统工具与运行环境 ==="
     local missing_req=0
     local req_tools=(python3 mount cp mv sync grep find readlink)
-    local opt_tools=(ldd readelf objdump xxd hexdump pgrep sv systemctl killall)
+    local opt_tools=(sdv gdv lv ldd readelf objdump xxd hexdump pgrep sv systemctl killall)
 
     echo "[必需工具]"
     for t in "${req_tools[@]}"; do
@@ -29,12 +30,12 @@ check_tools() {
         fi
     done
 
-    echo "[可选/辅助工具]"
+    echo "[车机开关与辅助工具]"
     for t in "${opt_tools[@]}"; do
         if command -v "$t" >/dev/null 2>&1; then
             printf "  [OK] %-10s -> %s\n" "$t" "$(command -v "$t")"
         else
-            printf "  [--] %-10s (未安装，不影响核心功能)\n" "$t"
+            printf "  [--] %-10s (未安装)\n" "$t"
         fi
     done
 
@@ -124,29 +125,76 @@ PYEOF
     fi
 }
 
-# 4. 探测 FEATURE_CamViewerServiceEnabled
+# 4. 读取 FEATURE_CamViewerServiceEnabled 当前值（优先 gdv，其次 lv，再次 sdv）
+read_feature_value() {
+    local out=""
+    if command -v gdv >/dev/null 2>&1; then
+        out="$(gdv "$FEATURE_NAME" 2>/dev/null || true)"
+    elif command -v lv >/dev/null 2>&1; then
+        out="$(lv "$FEATURE_NAME" 2>/dev/null || true)"
+    elif command -v sdv >/dev/null 2>&1; then
+        out="$(sdv "$FEATURE_NAME" 2>/dev/null || true)"
+    else
+        echo "__NO_TOOL__"
+        return
+    fi
+    # 清理首尾空白
+    echo "$out" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+# 检查开关状态
 check_feature_flag() {
     echo ""
-    echo "=== 探测配置开关: $FEATURE_NAME ==="
-    local hits
-    hits="$(grep -rn "$FEATURE_NAME" /etc /var/etc /usr/tesla/UI 2>/dev/null | head -n 20 || true)"
-    if [[ -n "$hits" ]]; then
-        echo "在以下位置找到 $FEATURE_NAME:"
-        echo "$hits"
-    else
-        echo "未在 /etc /var/etc /usr/tesla/UI 文本配置中直接搜到 $FEATURE_NAME。"
+    echo "=== 检查功能开关: $FEATURE_NAME（娱乐/媒体 → 摄像头实时查看服务）==="
+    local val
+    val="$(read_feature_value)"
+    if [[ "$val" == "__NO_TOOL__" ]]; then
+        echo "  [警告] 未检测到 sdv / gdv / lv 工具，无法直接读取 $FEATURE_NAME。"
+        return
     fi
 
-    echo "可用的车机配置工具:"
-    local found_tool=0
-    for tool in sdv sdata gt_get_config carserver-cli; do
-        if command -v "$tool" >/dev/null 2>&1; then
-            echo "  - $(command -v "$tool")"
-            found_tool=1
-        fi
-    done
-    [[ "$found_tool" -eq 1 ]] || echo "  (未检测到常见配置 CLI)"
-    echo "提示: 请确保同时开启 $FEATURE_NAME=true。"
+    if [[ -z "$val" ]]; then
+        echo "  [提示] 读取结果为空（可能该 key 当前未设置或需要指定参数）。"
+    elif echo "$val" | grep -qiE '(^|[=[:space:]])true$'; then
+        echo "  [已打开] $FEATURE_NAME = $val"
+    else
+        echo "  [未打开] $FEATURE_NAME = $val（目标值: true）"
+    fi
+}
+
+# 经 sdv 写入开关并回读校验
+set_feature_flag() {
+    local target_val="$1"
+    echo ""
+    echo "=== 经 sdv 设置功能开关: $FEATURE_NAME -> $target_val ==="
+    if ! command -v sdv >/dev/null 2>&1; then
+        echo "  [错误] 未找到 sdv 命令，无法自动写入 $FEATURE_NAME。" >&2
+        return 1
+    fi
+
+    # 首次修改前记录原值，方便 restore 时还原
+    local before_val
+    before_val="$(read_feature_value)"
+    if [[ -n "$before_val" && "$before_val" != "__NO_TOOL__" && ! -f "$FEATURE_ORIG_FILE" ]]; then
+        mkdir -p "$BACKUP_DIR"
+        echo "$before_val" > "$FEATURE_ORIG_FILE"
+        echo "  已记录原值: $before_val -> $FEATURE_ORIG_FILE"
+    fi
+
+    echo "  执行写入: sdv $FEATURE_NAME $target_val"
+    sdv "$FEATURE_NAME" "$target_val"
+
+    # 回读校验
+    local after_val
+    after_val="$(read_feature_value)"
+    echo "  回读结果: ${after_val:-<空>}"
+    if echo "$after_val" | grep -qiE "(^|[=[:space:]])${target_val}$"; then
+        echo "  [校验通过] $FEATURE_NAME 已确认为 $target_val"
+        return 0
+    else
+        echo "  [校验警告] 回读值 ($after_val) 与期望值 ($target_val) 不完全匹配，请手动确认。" >&2
+        return 1
+    fi
 }
 
 # 5. 重启车机 UI
@@ -188,11 +236,12 @@ restart_ui() {
 }
 
 usage() {
-    echo "用法: $0 {check|patch|restore|restart-ui}"
-    echo "  check      - 检查工具/运行库/ELF架构、只读核对三处原字节，并探测 $FEATURE_NAME"
-    echo "  patch      - 执行完整检查、备份原文件，校验原字节一致后写入补丁 ($PATCH_HEX)"
-    echo "  restore    - 从 $BACKUP_DIR 一键还原原文件"
-    echo "  restart-ui - 自动探测并重启车机 UI 服务"
+    echo "用法: $0 {check|patch|enable-feature|restore|restart-ui}"
+    echo "  check          - 检查工具/运行库/ELF架构、只读核对三处原字节，并读取 $FEATURE_NAME 状态"
+    echo "  patch          - 备份原文件、校验原字节一致后写入补丁 ($PATCH_HEX)，并经 sdv 设为 true 后回读校验"
+    echo "  enable-feature - 单独经 sdv 将 $FEATURE_NAME 设为 true 并回读校验"
+    echo "  restore        - 从 $BACKUP_DIR 一键还原原文件，并尝试还原 $FEATURE_NAME 原值"
+    echo "  restart-ui     - 自动探测并重启车机 UI 服务"
     exit 1
 }
 
@@ -207,6 +256,11 @@ fi
 if [[ "$MODE" == "restart-ui" ]]; then
     restart_ui
     exit 0
+fi
+
+if [[ "$MODE" == "enable-feature" ]]; then
+    set_feature_flag "true"
+    exit $?
 fi
 
 check_tools
@@ -301,14 +355,14 @@ if len(unique) != 1:
 
 orig = next(iter(unique))
 if orig == patch_bytes:
-    print("三个文件已经打过补丁，无需重复操作。")
+    print("三个文件已经打过补丁，跳过二进制写入。")
     sys.exit(0)
 
 print(f"三处原字节一致: {orig.hex(' ')} -> 将替换为: {patch_bytes.hex(' ')}")
 ans = input("确认继续写入补丁？输入 yes 确认: ").strip()
 if ans != "yes":
     print("已取消。")
-    sys.exit(0)
+    sys.exit(10)
 
 for name, path, off in targets:
     tmp = path + ".patched"
@@ -326,11 +380,13 @@ for name, path, off in targets:
     print(f"  [OK] {name:6s} -> {path} @ {hex(off)} = {verify.hex(' ')}")
 PYEOF
 
+        echo "=== 4. 写入功能开关并回读校验 ==="
+        set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
+
         sync
-        check_feature_flag
         echo ""
-        echo "=== 补丁完成 ==="
-        echo "下一步: 确认开启 $FEATURE_NAME 后，运行 $0 restart-ui 或 reboot 生效。"
+        echo "=== 全部完成 ==="
+        echo "下一步: 运行 $0 restart-ui 或 reboot 使补丁与开关生效。"
         ;;
 
     restore)
@@ -348,6 +404,15 @@ PYEOF
             mv -f "${f}.restore" "$f"
             echo "  [已还原] $f"
         done
+
+        if [[ -f "$FEATURE_ORIG_FILE" ]]; then
+            orig_feat="$(cat "$FEATURE_ORIG_FILE" | awk '{print $NF}')"
+            if [[ -n "$orig_feat" ]]; then
+                echo "=== 还原功能开关 $FEATURE_NAME -> $orig_feat ==="
+                set_feature_flag "$orig_feat" || true
+            fi
+        fi
+
         sync
         echo "还原完成，请运行 $0 restart-ui 或 reboot 生效。"
         ;;
