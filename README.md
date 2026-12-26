@@ -4,8 +4,8 @@
 
 > **风险提示**
 > - 文件偏移地址**强绑定特定固件版本**，实操前务必先运行 `check` 并用反汇编工具确认该偏移确实是 `VehicleUtils::hasWebcamLocale()` 的入口。
-> - 本脚本**先在只读状态下完成校验并二次确认**，确认后才重新挂载可写并备份原文件至 `/var/tmp/webcam_backup`，采用“修改副本 + 校验 + 原子替换”避免覆盖运行中的二进制。
-> - 修改车机系统文件存在风险，请自行评估并做好额外离线备份。
+> - 默认 `patch` 模式采用 **无损 `mount --bind` 挂载**（副本写入 `/var/car-menu/`），全程不挂载根分区为可写、不动 `/usr` 原件；重启/断电后自动恢复原厂状态，天然防变砖。
+> - 如需重启后仍持久保留，可配合开机脚本重新挂载，或显式使用 `patch-rw` 持久化覆写模式（修改系统文件存在风险，请自行评估并做好离线备份）。
 
 ---
 
@@ -21,11 +21,11 @@ b0 01 c3 90 90  →  mov al, 1 ; ret ; nop ; nop
 - `c3` (`ret`)：立刻返回，跳过后续地区检查逻辑。
 - `90 90` (`nop; nop`)：补齐 5 字节占位。
 
-| 组件 | 车机路径 | 文件偏移 | 目标函数 |
-| :--- | :--- | :--- | :--- |
-| GUI 库 | `/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0` | `0x3736ba0` (57895840) | `VehicleUtils::hasWebcamLocale()` |
-| VAPI 库 | `/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0` | `0x6ed0c0` (7262400) | `VehicleUtils::hasWebcamLocale()` |
-| QtCarServer | 动态查找（通常 `/usr/tesla/UI/bin/QtCarServer`） | `0xb7f2e0` (12055264) | 同一函数的 Server 副本 |
+| 组件 | 车机路径 | 文件偏移 | 无损副本路径（默认） | 目标函数 |
+| :--- | :--- | :--- | :--- | :--- |
+| GUI 库 | `/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0` | `0x3736ba0` (57895840) | `/var/car-menu/libGUI.patch` | `VehicleUtils::hasWebcamLocale()` |
+| VAPI 库 | `/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0` | `0x6ed0c0` (7262400) | `/var/car-menu/libVAPI.patch` | `VehicleUtils::hasWebcamLocale()` |
+| QtCarServer | 动态查找（通常 `/usr/tesla/UI/bin/QtCarServer`） | `0xb7f2e0` (12055264) | `/var/car-menu/QtCarServer.patch` | 同一函数的 Server 副本 |
 
 ---
 
@@ -36,19 +36,16 @@ b0 01 c3 90 90  →  mov al, 1 ; ret ; nop ; nop
 - **写入与校验方式**：
   - 写入：`sdv FEATURE_CamViewerServiceEnabled true`
   - 回读校验：优先通过 `gdv`（其次 `lv` / `sdv`）回读 `FEATURE_CamViewerServiceEnabled` 并核对是否为 `true`。
-  - 如果使用车机工具箱/配置界面操作，也可直接点 **「已打开 (true)」**（底层同样经 `sdv` 写入并回读校验）。
 
 ---
 
 ## 脚本内置检查与加固特性
 
-- **零 Python 硬依赖（双引擎自动降级）**：有 `python3` 时优先使用 `python3`；若精简车机未安装 `python3`，自动降级为纯 Shell + `dd` + `od` + `printf`。
-- **最少外部工具依赖**：已去除对 `awk`、`sed`、`tr`、`basename`、`cat`、`head` 的隐式依赖，核心仅依赖基础工具（`id`/`mkdir`/`cp`/`mv`/`mount`/`sync`/`grep`）。
-- **自动补全车机 `PATH`**：自动包含 `/usr/local/bin`、`/usr/tesla/bin`、`/usr/tesla/UI/bin`，避免 SSH 环境变量精简导致找不到 `sdv`/`gdv`/`lv`。
-- **ELF 架构校验**：校验三个文件均为合法的 **64-bit x86-64 little-endian ELF**，防止误操作非 x86-64 架构。
-- **动态运行库依赖检查**：若系统存在 `ldd`，自动附带 `LD_LIBRARY_PATH=/usr/tesla/UI/lib` 检查依赖，避免误报 `not found`。
-- **先校验再挂载**：`patch` 模式在只读状态下校验三处原字节一致并等待输入 `yes` 确认后，才执行 `mount -o remount,rw /` 与备份写入。
-- **开关写入与回读校验**：写入 `FEATURE_CamViewerServiceEnabled=true` 前记录原值，写入后自动回读确认。
+- **默认无损 `mount --bind`（不动根分区）**：修改 `/var/car-menu/*.patch` 副本后执行 `mount --bind` 并附带 `remount,bind,exec,nosuid,nodev`（解决 `/var` 分区 `noexec` 导致 `.so` 或 `QtCarServer` 无法加载的问题）；支持与 `/var/car-menu/` 下其他补丁叠加共存。
+- **零 Python 硬依赖（高速降级）**：有 `python3` 时优先使用 `python3`；无 `python3` 时自动优先使用 `od -j/-N` 随机偏移读取（避免大偏移下 `dd bs=1 skip` 过慢）+ `dd` 写入。
+- **最少外部工具依赖**：无 `awk`、`sed`、`tr`、`basename`、`cat`、`head` 隐式依赖，挂载与进程映射检查均以纯 Bash 解析 `/proc`。
+- **强防误刷校验**：校验 64-bit x86-64 little-endian ELF、动态库依赖（`ldd`）、三处原字节一致性，拒绝全零/`90`/`cc`/`ff` 填充区误判，并支持通过环境变量 `EXPECTED_ORIG_B5="xx xx xx xx xx"` 做严格原字节白名单核对。
+- **全服务重启与内存映射校验**：`restart-ui` 自动覆盖 `qtcar` 与 `qtcar-vehicle` 等相关 runit 服务，重启后执行 `sv status` 并比对 `/proc/$pid/map_files/` 的 SHA256，确认运行中进程已真正加载补丁版本。
 
 ---
 
@@ -80,16 +77,27 @@ chmod +x /var/tmp/patch_webcam.sh
 # 1. 只读检查（环境/运行库/ELF架构、三处原字节一致性、FEATURE_CamViewerServiceEnabled 当前状态）
 /var/tmp/patch_webcam.sh check
 
-# 2. 打补丁 + 经 sdv 开启 FEATURE_CamViewerServiceEnabled 并回读校验（需输入 yes 确认）
+# 2. [推荐] 无损 bind 打补丁 + 经 sdv 开启 FEATURE_CamViewerServiceEnabled 并回读校验（需输入 yes 确认）
 /var/tmp/patch_webcam.sh patch
+
+# （可选）持久化覆写模式：挂载 / 为可写、备份原文件至 /var/tmp/webcam_backup 并原子替换
+/var/tmp/patch_webcam.sh patch-rw
 
 # （可选）仅单独写入并回读校验 FEATURE_CamViewerServiceEnabled=true
 /var/tmp/patch_webcam.sh enable-feature
 
-# 3. 重启车机 UI 使其生效
+# 3. 重启车机 UI 与 VAPI 服务（qtcar / qtcar-vehicle）并校验进程内存映射
 /var/tmp/patch_webcam.sh restart-ui
-# 或直接整机重启：reboot / 长按方向盘双滚轮
 
-# 4. 如需回滚，一键从备份恢复原文件及开关原值
+# 4. 随时查看挂载状态、偏移字节、开关状态及进程实际加载映射
+/var/tmp/patch_webcam.sh status
+
+# 5. 一键回滚（卸载 bind 挂载；若曾使用 patch-rw 则从备份还原原文件并恢复开关原值）
 /var/tmp/patch_webcam.sh restore
 ```
+
+### 环境变量选项
+
+- `PATCH_DIR`：自定义 bind 副本目录（默认 `/var/car-menu`）。
+- `BACKUP_DIR`：自定义 `patch-rw` 备份与开关原值记录目录（默认 `/var/tmp/webcam_backup`）。
+- `EXPECTED_ORIG_B5`：指定期望的原厂前 5 字节（如 `EXPECTED_ORIG_B5="41 54 55 53 48" /var/tmp/patch_webcam.sh patch`），不匹配则拒绝写入。
