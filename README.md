@@ -4,7 +4,7 @@
 
 > **风险提示**
 > - 文件偏移地址**强绑定特定固件版本**，实操前务必先运行 `check` 并用反汇编工具确认该偏移确实是 `VehicleUtils::hasWebcamLocale()` 的入口。
-> - 本脚本会自动备份原文件到 `/var/tmp/webcam_backup`，并采用“修改副本 + 原子替换”避免覆盖运行中的二进制。
+> - 本脚本**先在只读状态下完成校验并二次确认**，确认后才重新挂载可写并备份原文件至 `/var/tmp/webcam_backup`，采用“修改副本 + 校验 + 原子替换”避免覆盖运行中的二进制。
 > - 修改车机系统文件存在风险，请自行评估并做好额外离线备份。
 
 ---
@@ -40,15 +40,15 @@ b0 01 c3 90 90  →  mov al, 1 ; ret ; nop ; nop
 
 ---
 
-## 脚本内置检查项
+## 脚本内置检查与加固特性
 
-- **必需与可选工具检查**：校验 `python3`、`mount`、`cp`、`mv`、`sync`、`grep`、`find`、`readlink` 以及 `sdv`/`gdv`/`lv`/`ldd`/`readelf`/`objdump`/`sv`/`killall` 等工具。
-- **Python 环境检查**：验证 `python3` 版本及 `os`、`shutil`、`struct` 标准库。
-- **ELF 架构校验**：校验三个文件均为合法的 **64-bit x86-64 ELF**，防止误操作非 x86-64 架构。
-- **动态运行库依赖检查**：若系统存在 `ldd`，检查三个目标文件的动态库依赖状态。
-- **原字节一致性校验**：写入前校验三处偏移的前 5 字节完全一致，不一致直接中止。
+- **零 Python 硬依赖（双引擎自动降级）**：有 `python3` 时优先使用 `python3`；若精简车机未安装 `python3`，自动降级为纯 Shell + `dd` + `od` + `printf`。
+- **最少外部工具依赖**：已去除对 `awk`、`sed`、`tr`、`basename`、`cat`、`head` 的隐式依赖，核心仅依赖基础工具（`id`/`mkdir`/`cp`/`mv`/`mount`/`sync`/`grep`）。
+- **自动补全车机 `PATH`**：自动包含 `/usr/local/bin`、`/usr/tesla/bin`、`/usr/tesla/UI/bin`，避免 SSH 环境变量精简导致找不到 `sdv`/`gdv`/`lv`。
+- **ELF 架构校验**：校验三个文件均为合法的 **64-bit x86-64 little-endian ELF**，防止误操作非 x86-64 架构。
+- **动态运行库依赖检查**：若系统存在 `ldd`，自动附带 `LD_LIBRARY_PATH=/usr/tesla/UI/lib` 检查依赖，避免误报 `not found`。
+- **先校验再挂载**：`patch` 模式在只读状态下校验三处原字节一致并等待输入 `yes` 确认后，才执行 `mount -o remount,rw /` 与备份写入。
 - **开关写入与回读校验**：写入 `FEATURE_CamViewerServiceEnabled=true` 前记录原值，写入后自动回读确认。
-- **保护性备份**：首次备份原文件至 `/var/tmp/webcam_backup`，重复运行不覆盖原始备份。
 
 ---
 
