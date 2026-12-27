@@ -1,8 +1,9 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
-# 补全车机常见 PATH，防止 SSH 默认环境找不到 sdv/gdv/lv/sv 等工具
-export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/tesla/bin:/usr/tesla/UI/bin"
+# 补全车机常见 PATH，防止 SSH 默认环境找不到 ldvs/sdv/sv 等工具
+PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/tesla/bin:/usr/tesla/UI/bin"
+export PATH
 
 # 默认无损 bind 挂载目录（与 /var/car-menu/ 体系兼容，支持与其他补丁叠加共存）
 PATCH_DIR="${PATCH_DIR:-/var/car-menu}"
@@ -27,43 +28,61 @@ FEATURE_ORIG_FILE="$BACKUP_DIR/${FEATURE_NAME}.orig"
 
 BYTE_ENGINE=""
 OD_HAS_SEEK=0
+CR="$(printf '\r')"
+TAB="$(printf '\t')"
+BIND_MOUNTED_LIST=""
 
-# 纯 Bash 去除首尾空白和 CR
+# 纯 POSIX sh 去除首尾空白和 CR
 trim() {
-    local s="$1"
-    s="${s//$'\r'/}"
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "$s"
+    _tr_s="$1"
+    while :; do
+        case "$_tr_s" in
+            *"$CR") _tr_s="${_tr_s%"$CR"}" ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case "$_tr_s" in
+            ' '*|"$TAB"*) _tr_s="${_tr_s#?}" ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case "$_tr_s" in
+            *' '|*"$TAB") _tr_s="${_tr_s%?}" ;;
+            *) break ;;
+        esac
+    done
+    printf '%s' "$_tr_s"
 }
 
-# 1. 运行环境与工具检查（支持无 Python 自动降级到 od -j / dd）
+# 1. 运行环境与工具检查（纯 POSIX sh，支持无 Python 自动降级到 od -j / dd）
 check_tools() {
     echo "=== 检查系统工具与运行环境 ==="
-    local missing_req=0
-    local req_tools=(id mkdir cp mv mount umount sync grep)
-    local opt_tools=(python3 dd od wc stat sha256sum sdv gdv lv ldd readelf objdump xxd hexdump pidof pgrep find readlink sv killall)
+    _ct_missing=0
+    _ct_req="id mkdir cp mv mount umount sync grep"
+    _ct_opt="python3 dd od wc stat sha256sum ldvs sdv gdv lv ldd pidof pgrep find readlink sv killall"
 
     echo "[必需基础工具]"
-    for t in "${req_tools[@]}"; do
-        if command -v "$t" >/dev/null 2>&1; then
-            printf "  [OK] %-10s -> %s\n" "$t" "$(command -v "$t")"
+    for _t in $_ct_req; do
+        if command -v "$_t" >/dev/null 2>&1; then
+            printf "  [OK] %-10s -> %s\n" "$_t" "$(command -v "$_t")"
         else
-            printf "  [缺失] %-8s (必需)\n" "$t"
-            missing_req=1
+            printf "  [缺失] %-8s (必需)\n" "$_t"
+            _ct_missing=1
         fi
     done
 
     echo "[二进制引擎与辅助工具]"
-    for t in "${opt_tools[@]}"; do
-        if command -v "$t" >/dev/null 2>&1; then
-            printf "  [OK] %-10s -> %s\n" "$t" "$(command -v "$t")"
+    for _t in $_ct_opt; do
+        if command -v "$_t" >/dev/null 2>&1; then
+            printf "  [OK] %-10s -> %s\n" "$_t" "$(command -v "$_t")"
         else
-            printf "  [--] %-10s (未安装)\n" "$t"
+            printf "  [--] %-10s (未安装)\n" "$_t"
         fi
     done
 
-    if [[ "$missing_req" -ne 0 ]]; then
+    if [ "$_ct_missing" -ne 0 ]; then
         echo "错误: 缺少必需基础工具，无法继续执行。" >&2
         exit 1
     fi
@@ -79,7 +98,7 @@ check_tools() {
         echo "[读写引擎] python3 ($(python3 -c 'import sys; print(sys.version.split()[0])'))"
     elif command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
         BYTE_ENGINE="dd"
-        if [[ "$OD_HAS_SEEK" -eq 1 ]]; then
+        if [ "$OD_HAS_SEEK" -eq 1 ]; then
             echo "[读写引擎] od (-j/-N) + dd（无 python3 快速降级模式）"
         else
             echo "[读写引擎] dd + od（无 python3 兼容降级模式）"
@@ -92,48 +111,48 @@ check_tools() {
 
 # 获取文件大小（字节）
 get_file_size() {
-    local path="$1"
-    if [[ "$BYTE_ENGINE" == "python3" ]]; then
-        python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$path"
+    _gfs_path="$1"
+    if [ "$BYTE_ENGINE" = "python3" ]; then
+        python3 -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$_gfs_path"
     elif command -v stat >/dev/null 2>&1; then
-        stat -c '%s' "$path" 2>/dev/null || wc -c < "$path"
+        stat -c '%s' "$_gfs_path" 2>/dev/null || wc -c < "$_gfs_path"
     else
-        wc -c < "$path"
+        wc -c < "$_gfs_path"
     fi
 }
 
 # 读取指定偏移的 N 个字节，返回单空格分隔的小写十六进制
 read_hex_bytes() {
-    local path="$1"
-    local offset="$2"
-    local count="$3"
-    if [[ "$BYTE_ENGINE" == "python3" ]]; then
-        python3 - "$path" "$offset" "$count" <<'PYEOF'
+    _rhb_path="$1"
+    _rhb_off="$2"
+    _rhb_cnt="$3"
+    if [ "$BYTE_ENGINE" = "python3" ]; then
+        python3 - "$_rhb_path" "$_rhb_off" "$_rhb_cnt" <<'PYEOF'
 import sys
 path, off, cnt = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 with open(path, "rb") as f:
     f.seek(off)
     print(f.read(cnt).hex(" "))
 PYEOF
-    elif [[ "$OD_HAS_SEEK" -eq 1 ]]; then
-        local raw
-        raw="$(od -An -tx1 -j "$offset" -N "$count" "$path" 2>/dev/null)"
-        set -- $raw
+    elif [ "$OD_HAS_SEEK" -eq 1 ]; then
+        _rhb_raw="$(od -An -tx1 -j "$_rhb_off" -N "$_rhb_cnt" "$_rhb_path" 2>/dev/null)"
+        # shellcheck disable=SC2086
+        set -- $_rhb_raw
         printf '%s' "$*"
     else
-        local raw
-        raw="$(dd if="$path" bs=1 skip="$offset" count="$count" 2>/dev/null | od -An -tx1)"
-        set -- $raw
+        _rhb_raw="$(dd if="$_rhb_path" bs=1 skip="$_rhb_off" count="$_rhb_cnt" 2>/dev/null | od -An -tx1)"
+        # shellcheck disable=SC2086
+        set -- $_rhb_raw
         printf '%s' "$*"
     fi
 }
 
 # 向副本文件的指定偏移写入 5 字节补丁
 write_patch_bytes() {
-    local tmp_path="$1"
-    local offset="$2"
-    if [[ "$BYTE_ENGINE" == "python3" ]]; then
-        python3 - "$tmp_path" "$offset" "$PATCH_HEX" <<'PYEOF'
+    _wpb_path="$1"
+    _wpb_off="$2"
+    if [ "$BYTE_ENGINE" = "python3" ]; then
+        python3 - "$_wpb_path" "$_wpb_off" "$PATCH_HEX" <<'PYEOF'
 import os, sys
 path, off, data = sys.argv[1], int(sys.argv[2]), bytes.fromhex(sys.argv[3])
 with open(path, "r+b") as f:
@@ -143,93 +162,118 @@ with open(path, "r+b") as f:
     os.fsync(f.fileno())
 PYEOF
     else
-        printf "$PATCH_OCT" | dd of="$tmp_path" bs=1 seek="$offset" conv=notrunc 2>/dev/null
+        printf "$PATCH_OCT" | dd of="$_wpb_path" bs=1 seek="$_wpb_off" conv=notrunc 2>/dev/null
     fi
 }
 
-# 纯 Bash 检查路径是否已作为挂载点存在
-is_mounted() {
-    local target="$1"
-    local dev mnt rest
-    if [[ -r /proc/mounts ]]; then
-        while read -r dev mnt rest; do
-            if [[ "$mnt" == "$target" ]]; then
-                return 0
+# 纯 POSIX sh 解析 /proc/mounts，获取路径最后一条挂载记录的选项（未挂载则输出空）
+get_mount_opts() {
+    _gmo_target="$1"
+    _gmo_found=""
+    if [ -r /proc/mounts ]; then
+        while read -r _gmo_dev _gmo_mnt _gmo_fs _gmo_opts _gmo_rest; do
+            if [ "$_gmo_mnt" = "$_gmo_target" ]; then
+                _gmo_found="$_gmo_opts"
             fi
         done < /proc/mounts
     fi
-    return 1
+    printf '%s' "$_gmo_found"
+}
+
+is_mounted() {
+    [ -n "$(get_mount_opts "$1")" ]
+}
+
+mount_has_noexec() {
+    _mhn_opts="$(get_mount_opts "$1")"
+    case ",$_mhn_opts," in
+        *,noexec,*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# bind 挂载失败时的 trap 自动回滚
+rollback_bind_mounts() {
+    if [ -n "$BIND_MOUNTED_LIST" ]; then
+        echo "" >&2
+        echo "  [回滚] 挂载或校验失败，正在自动卸载本次已挂载的 bind 项..." >&2
+        for _rb_target in $BIND_MOUNTED_LIST; do
+            umount -l "$_rb_target" 2>/dev/null || true
+            echo "  [已回滚卸载] $_rb_target" >&2
+        done
+        BIND_MOUNTED_LIST=""
+    fi
 }
 
 # 2. 自动定位 QtCarServer
 find_qtcar_server() {
-    if [[ -f "/usr/tesla/UI/bin/QtCarServer" ]]; then
+    if [ -f "/usr/tesla/UI/bin/QtCarServer" ]; then
         echo "/usr/tesla/UI/bin/QtCarServer"
-        return
+        return 0
     fi
     if command -v pgrep >/dev/null 2>&1 && command -v readlink >/dev/null 2>&1; then
-        local pid exe
-        pid="$(pgrep -x QtCarServer 2>/dev/null | { read -r first && echo "$first"; } || true)"
-        if [[ -n "$pid" && -r "/proc/$pid/exe" ]]; then
-            exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
-            if [[ -n "$exe" && -f "$exe" ]]; then
-                echo "$exe"
-                return
+        _fqs_pid="$(pgrep -x QtCarServer 2>/dev/null | { IFS= read -r _first && printf '%s' "$_first"; } || true)"
+        if [ -n "$_fqs_pid" ] && [ -r "/proc/$_fqs_pid/exe" ]; then
+            _fqs_exe="$(readlink -f "/proc/$_fqs_pid/exe" 2>/dev/null || true)"
+            if [ -n "$_fqs_exe" ] && [ -f "$_fqs_exe" ]; then
+                echo "$_fqs_exe"
+                return 0
             fi
         fi
     fi
     if command -v find >/dev/null 2>&1; then
-        local found
-        found="$(find /usr/tesla -name QtCarServer -type f 2>/dev/null | { read -r first && echo "$first"; } || true)"
-        if [[ -n "$found" ]]; then
-            echo "$found"
-            return
+        _fqs_found="$(find /usr/tesla -name QtCarServer -type f 2>/dev/null | { IFS= read -r _first && printf '%s' "$_first"; } || true)"
+        if [ -n "$_fqs_found" ]; then
+            echo "$_fqs_found"
+            return 0
         fi
     fi
     echo "错误: 未找到 QtCarServer，请手动修改脚本中的路径。" >&2
     exit 1
 }
 
-# 3. 检查 ELF 架构 (64-bit x86-64 little-endian) 及动态运行库依赖
+# 3. 检查单个 ELF 架构 (64-bit x86-64 little-endian)
+check_one_elf() {
+    _coe_f="$1"
+    if [ ! -f "$_coe_f" ]; then
+        echo "[错误] 文件不存在: $_coe_f" >&2
+        exit 1
+    fi
+    _coe_hdr="$(read_hex_bytes "$_coe_f" 0 20)"
+    # shellcheck disable=SC2086
+    set -- $_coe_hdr
+    if [ "$#" -lt 20 ] || [ "$1$2$3$4" != "7f454c46" ]; then
+        echo "[错误] 非标准 ELF 文件: $_coe_f" >&2
+        exit 1
+    fi
+    # EI_CLASS=02 (64-bit), EI_DATA=01 (little-endian), e_machine=3e 00 (62 = x86-64)
+    if [ "$5" != "02" ] || [ "$6" != "01" ] || [ "${19}${20}" != "3e00" ]; then
+        echo "[错误] 架构不匹配 (期望 x86-64 64-bit LE): $_coe_f (class=$5 data=$6 machine=${19}${20})" >&2
+        echo "中止: 补丁字节 $PATCH_HEX 仅适用于 x86-64 架构！" >&2
+        exit 1
+    fi
+    _coe_sz="$(trim "$(get_file_size "$_coe_f")")"
+    echo "  [ELF OK] x86-64 64-bit (${_coe_sz} bytes): $_coe_f"
+}
+
 check_elf_and_libs() {
-    local files=("$@")
     echo ""
     echo "=== 检查目标 ELF 架构与动态运行库 ==="
-    for f in "${files[@]}"; do
-        if [[ ! -f "$f" ]]; then
-            echo "[错误] 文件不存在: $f" >&2
-            exit 1
-        fi
-        local hdr_hex
-        hdr_hex="$(read_hex_bytes "$f" 0 20)"
-        local b=($hdr_hex)
-        if [[ "${#b[@]}" -lt 20 || "${b[0]}${b[1]}${b[2]}${b[3]}" != "7f454c46" ]]; then
-            echo "[错误] 非标准 ELF 文件: $f" >&2
-            exit 1
-        fi
-        # EI_CLASS=02 (64-bit), EI_DATA=01 (little-endian), e_machine=3e 00 (62 = x86-64)
-        if [[ "${b[4]}" != "02" || "${b[5]}" != "01" || "${b[18]}${b[19]}" != "3e00" ]]; then
-            echo "[错误] 架构不匹配 (期望 x86-64 64-bit LE): $f (class=${b[4]} data=${b[5]} machine=${b[18]}${b[19]})" >&2
-            echo "中止: 补丁字节 $PATCH_HEX 仅适用于 x86-64 架构！" >&2
-            exit 1
-        fi
-        local sz
-        sz="$(trim "$(get_file_size "$f")")"
-        echo "  [ELF OK] x86-64 64-bit (${sz} bytes): $f"
+    for _cel_f in "$@"; do
+        check_one_elf "$_cel_f"
     done
 
     if command -v ldd >/dev/null 2>&1; then
         echo "[动态运行库依赖检查 (ldd, 含 /usr/tesla/UI/lib)]"
-        for f in "${files[@]}"; do
-            local missing
-            missing="$(LD_LIBRARY_PATH="/usr/tesla/UI/lib:${LD_LIBRARY_PATH:-}" ldd "$f" 2>&1 | grep -i "not found" || true)"
-            if [[ -n "$missing" ]]; then
-                echo "  [警告] $f 存在未解析的运行库:"
-                while IFS= read -r line; do
-                    echo "    $line"
-                done <<< "$missing"
+        for _cel_f in "$@"; do
+            _cel_missing="$(LD_LIBRARY_PATH="/usr/tesla/UI/lib:${LD_LIBRARY_PATH:-}" ldd "$_cel_f" 2>&1 | grep -i "not found" || true)"
+            if [ -n "$_cel_missing" ]; then
+                echo "  [警告] $_cel_f 存在未解析的运行库:"
+                printf '%s\n' "$_cel_missing" | while IFS= read -r _cel_line; do
+                    echo "    $_cel_line"
+                done
             else
-                echo "  [LIB OK] $f 动态库依赖解析正常"
+                echo "  [LIB OK] $_cel_f 动态库依赖解析正常"
             fi
         done
     else
@@ -237,70 +281,75 @@ check_elf_and_libs() {
     fi
 }
 
-# 4. 读取 FEATURE_CamViewerServiceEnabled 当前值（优先 gdv，其次 lv，再次 sdv）
+# 4. 读取 FEATURE_CamViewerServiceEnabled 当前值（优先 ldvs，其次 gdv/lv；绝不用 sdv 当 getter）
 read_feature_value() {
-    local out=""
-    if command -v gdv >/dev/null 2>&1; then
-        out="$(gdv "$FEATURE_NAME" 2>/dev/null || true)"
+    _rfv_out=""
+    if command -v ldvs >/dev/null 2>&1; then
+        _rfv_line="$(ldvs 2>/dev/null | grep "^${FEATURE_NAME}=" | { IFS= read -r _first && printf '%s' "$_first"; } || true)"
+        if [ -n "$_rfv_line" ]; then
+            _rfv_out="${_rfv_line#*=}"
+        fi
+    elif command -v gdv >/dev/null 2>&1; then
+        _rfv_out="$(gdv "$FEATURE_NAME" 2>/dev/null || true)"
     elif command -v lv >/dev/null 2>&1; then
-        out="$(lv "$FEATURE_NAME" 2>/dev/null || true)"
-    elif command -v sdv >/dev/null 2>&1; then
-        out="$(sdv "$FEATURE_NAME" 2>/dev/null || true)"
+        _rfv_out="$(lv "$FEATURE_NAME" 2>/dev/null || true)"
     else
         printf '%s' "__NO_TOOL__"
-        return
+        return 0
     fi
-    trim "$out"
+    trim "$_rfv_out"
 }
 
 check_feature_flag() {
     echo ""
     echo "=== 检查功能开关: $FEATURE_NAME（娱乐/媒体 → 摄像头实时查看服务）==="
-    local val
-    val="$(read_feature_value)"
-    if [[ "$val" == "__NO_TOOL__" ]]; then
-        echo "  [警告] 未检测到 sdv / gdv / lv 工具，无法直接读取 $FEATURE_NAME。"
-        return
+    _cff_val="$(read_feature_value)"
+    if [ "$_cff_val" = "__NO_TOOL__" ]; then
+        echo "  [警告] 未检测到 ldvs / gdv / lv 工具，无法直接读取 $FEATURE_NAME。"
+        return 0
     fi
 
-    if [[ -z "$val" ]]; then
-        echo "  [提示] 读取结果为空（可能该 key 当前未设置或需要指定参数）。"
-    elif printf '%s\n' "$val" | grep -qiE '(^|[=[:space:]])true$'; then
-        echo "  [已打开] $FEATURE_NAME = $val"
+    if [ -z "$_cff_val" ]; then
+        echo "  [提示] 读取结果为空（可能该 key 当前未设置）。"
+    elif printf '%s\n' "$_cff_val" | grep -qiE '(^|[=[:space:]])true$'; then
+        echo "  [已打开] $FEATURE_NAME = $_cff_val"
     else
-        echo "  [未打开] $FEATURE_NAME = $val（目标值: true）"
+        echo "  [未打开] $FEATURE_NAME = $_cff_val（目标值: true）"
     fi
 }
 
-# 经 sdv 写入开关并回读校验
+# 经 sdv 写入开关并经 ldvs 回读校验
 set_feature_flag() {
-    local target_val="$1"
+    _sff_target="$1"
     echo ""
-    echo "=== 经 sdv 设置功能开关: $FEATURE_NAME -> $target_val ==="
+    echo "=== 经 sdv 设置功能开关: $FEATURE_NAME -> $_sff_target ==="
     if ! command -v sdv >/dev/null 2>&1; then
         echo "  [错误] 未找到 sdv 命令，无法自动写入 $FEATURE_NAME。" >&2
         return 1
     fi
 
-    local before_val
-    before_val="$(read_feature_value)"
-    if [[ -n "$before_val" && "$before_val" != "__NO_TOOL__" && ! -f "$FEATURE_ORIG_FILE" ]]; then
+    _sff_before="$(read_feature_value)"
+    if [ -n "$_sff_before" ] && [ "$_sff_before" != "__NO_TOOL__" ] && [ ! -f "$FEATURE_ORIG_FILE" ]; then
         mkdir -p "$BACKUP_DIR"
-        printf '%s\n' "$before_val" > "$FEATURE_ORIG_FILE"
-        echo "  已记录原值: $before_val -> $FEATURE_ORIG_FILE"
+        printf '%s\n' "$_sff_before" > "$FEATURE_ORIG_FILE"
+        echo "  已记录原值: $_sff_before -> $FEATURE_ORIG_FILE"
     fi
 
-    echo "  执行写入: sdv $FEATURE_NAME $target_val"
-    sdv "$FEATURE_NAME" "$target_val"
+    echo "  执行写入: sdv $FEATURE_NAME $_sff_target"
+    sdv "$FEATURE_NAME" "$_sff_target"
 
-    local after_val
-    after_val="$(read_feature_value)"
-    echo "  回读结果: ${after_val:-<空>}"
-    if printf '%s\n' "$after_val" | grep -qiE "(^|[=[:space:]])${target_val}$"; then
-        echo "  [校验通过] $FEATURE_NAME 已确认为 $target_val"
+    _sff_after="$(read_feature_value)"
+    if [ "$_sff_after" = "__NO_TOOL__" ]; then
+        echo "  [提示] 未找到 ldvs/gdv/lv，跳过回读校验，请手动确认 $FEATURE_NAME。"
+        return 0
+    fi
+
+    echo "  回读结果: ${_sff_after:-<空>}"
+    if printf '%s\n' "$_sff_after" | grep -qiE "(^|[=[:space:]])${_sff_target}\$"; then
+        echo "  [校验通过] $FEATURE_NAME 已确认为 $_sff_target"
         return 0
     else
-        echo "  [校验警告] 回读值 (${after_val:-<空>}) 与期望值 ($target_val) 不完全匹配，请手动确认。" >&2
+        echo "  [校验警告] 回读值 (${_sff_after:-<空>}) 与期望值 ($_sff_target) 不完全匹配，请手动确认。" >&2
         return 1
     fi
 }
@@ -309,39 +358,41 @@ set_feature_flag() {
 verify_runtime_maps() {
     echo ""
     echo "=== 检查运行中进程内存映射 ==="
-    local pid="" proc_name=""
-    for proc_name in QtCar QtCarServer; do
+    for _vrm_proc in QtCar QtCarServer; do
+        _vrm_pid=""
         if command -v pidof >/dev/null 2>&1; then
-            pid="$(pidof "$proc_name" 2>/dev/null | { read -r first _ && echo "$first"; } || true)"
+            _vrm_pid="$(pidof "$_vrm_proc" 2>/dev/null | { read -r _first _rest && printf '%s' "$_first"; } || true)"
         elif command -v pgrep >/dev/null 2>&1; then
-            pid="$(pgrep -x "$proc_name" 2>/dev/null | { read -r first && echo "$first"; } || true)"
+            _vrm_pid="$(pgrep -x "$_vrm_proc" 2>/dev/null | { IFS= read -r _first && printf '%s' "$_first"; } || true)"
         fi
-        if [[ -n "$pid" && -r "/proc/$pid/maps" ]]; then
-            echo "  进程 $proc_name (PID=$pid):"
-            local lib_name target_path
-            for lib_name in libQtCarGUI.so.1.0.0 libQtCarVAPI.so.1.0.0; do
-                target_path="/usr/tesla/UI/lib/$lib_name"
-                local range="" mapped_path="" line addr perms off dev inode path
-                while read -r addr perms off dev inode path; do
-                    if [[ "$path" == *"$lib_name"* ]]; then
-                        range="$addr"
-                        mapped_path="$path"
-                        break
-                    fi
-                done < "/proc/$pid/maps"
 
-                if [[ -n "$range" ]]; then
-                    if command -v sha256sum >/dev/null 2>&1 && [[ -r "/proc/$pid/map_files/$range" ]]; then
-                        local h_disk h_mem
-                        h_disk="$(sha256sum "$target_path" 2>/dev/null | { read -r h _ && echo "$h"; } || true)"
-                        h_mem="$(sha256sum "/proc/$pid/map_files/$range" 2>/dev/null | { read -r h _ && echo "$h"; } || true)"
-                        if [[ -n "$h_disk" && "$h_disk" == "$h_mem" ]]; then
-                            echo "    [映射一致] $lib_name (SHA256 匹配当前磁盘/挂载文件)"
+        if [ -n "$_vrm_pid" ] && [ -r "/proc/$_vrm_pid/maps" ]; then
+            echo "  进程 $_vrm_proc (PID=$_vrm_pid):"
+            for _vrm_lib in libQtCarGUI.so.1.0.0 libQtCarVAPI.so.1.0.0; do
+                _vrm_target="/usr/tesla/UI/lib/$_vrm_lib"
+                _vrm_range=""
+                _vrm_mapped=""
+                while read -r _addr _perms _off _dev _inode _path; do
+                    case "${_path:-}" in
+                        *"$_vrm_lib"*)
+                            _vrm_range="$_addr"
+                            _vrm_mapped="$_path"
+                            break
+                            ;;
+                    esac
+                done < "/proc/$_vrm_pid/maps"
+
+                if [ -n "$_vrm_range" ]; then
+                    if command -v sha256sum >/dev/null 2>&1 && [ -r "/proc/$_vrm_pid/map_files/$_vrm_range" ]; then
+                        _vrm_hdisk="$(sha256sum "$_vrm_target" 2>/dev/null | { read -r _h _rest && printf '%s' "$_h"; } || true)"
+                        _vrm_hmem="$(sha256sum "/proc/$_vrm_pid/map_files/$_vrm_range" 2>/dev/null | { read -r _h _rest && printf '%s' "$_h"; } || true)"
+                        if [ -n "$_vrm_hdisk" ] && [ "$_vrm_hdisk" = "$_vrm_hmem" ]; then
+                            echo "    [映射一致] $_vrm_lib (SHA256 匹配当前磁盘/挂载文件)"
                         else
-                            echo "    [映射陈旧] $lib_name (进程仍在使用旧版本，请执行 restart-ui)"
+                            echo "    [映射陈旧] $_vrm_lib (进程仍在使用旧版本，请执行 restart-ui)"
                         fi
                     else
-                        echo "    [已映射] $lib_name -> $mapped_path"
+                        echo "    [已映射] $_vrm_lib -> $_vrm_mapped"
                     fi
                 fi
             done
@@ -352,50 +403,58 @@ verify_runtime_maps() {
 # 6. 重启车机 UI 与 VAPI 相关服务（覆盖 qtcar 与 qtcar-vehicle）
 restart_ui() {
     echo "=== 尝试重启车机 UI 与 VAPI 服务 ==="
-    local restarted=()
+    _ru_restarted=""
 
     if command -v sv >/dev/null 2>&1; then
-        local svc_dir svc svc_name
-        local candidates=()
-        for svc_dir in /etc/service /service; do
-            [[ -d "$svc_dir" ]] || continue
-            # 优先精确匹配常见服务名，再匹配其他 *qtcar* / *carserver*
-            for svc_name in qtcar qtcar-vehicle; do
-                if [[ -e "$svc_dir/$svc_name" ]]; then
-                    candidates+=("$svc_dir/$svc_name")
+        _ru_candidates=""
+        for _ru_dir in /etc/service /service; do
+            [ -d "$_ru_dir" ] || continue
+            for _ru_name in qtcar qtcar-vehicle; do
+                if [ -e "$_ru_dir/$_ru_name" ]; then
+                    _ru_svc="$_ru_dir/$_ru_name"
+                    case " $_ru_candidates " in
+                        *" $_ru_svc "*) ;;
+                        *) _ru_candidates="$_ru_candidates $_ru_svc" ;;
+                    esac
                 fi
             done
-            for svc in "$svc_dir"/*; do
-                [[ -e "$svc" ]] || continue
-                svc_name="${svc##*/}"
-                [[ "$svc_name" == "qtcar" || "$svc_name" == "qtcar-vehicle" ]] && continue
-                case "$svc_name" in
+            for _ru_svc in "$_ru_dir"/*; do
+                [ -e "$_ru_svc" ] || continue
+                _ru_name="${_ru_svc##*/}"
+                case "$_ru_name" in
+                    qtcar|qtcar-vehicle) continue ;;
                     *qtcar*|*QtCar*|*carserver*|*CarServer*)
-                        candidates+=("$svc")
+                        case " $_ru_candidates " in
+                            *" $_ru_svc "*) ;;
+                            *) _ru_candidates="$_ru_candidates $_ru_svc" ;;
+                        esac
                         ;;
                 esac
             done
         done
 
-        if [[ "${#candidates[@]}" -gt 0 ]]; then
+        if [ -n "$_ru_candidates" ]; then
             echo "检测到以下 runit 服务:"
-            for svc in "${candidates[@]}"; do
-                echo "  - $svc"
+            for _ru_svc in $_ru_candidates; do
+                echo "  - $_ru_svc"
             done
-            for svc in "${candidates[@]}"; do
-                read -r -p "执行 sv restart $svc ? [Y/n] " ans
-                if [[ -z "$ans" || "$ans" == "y" || "$ans" == "Y" ]]; then
-                    sv restart "$svc"
-                    restarted+=("$svc")
-                    echo "  已触发重启: $svc"
-                fi
+            for _ru_svc in $_ru_candidates; do
+                printf '执行 sv restart %s ? [Y/n] ' "$_ru_svc"
+                read -r _ru_ans || _ru_ans=""
+                case "$_ru_ans" in
+                    ""|y|Y)
+                        sv restart "$_ru_svc"
+                        _ru_restarted="$_ru_restarted $_ru_svc"
+                        echo "  已触发重启: $_ru_svc"
+                        ;;
+                esac
             done
 
-            if [[ "${#restarted[@]}" -gt 0 ]]; then
+            if [ -n "$_ru_restarted" ]; then
                 echo "等待 5 秒确认服务状态..."
                 sleep 5
-                for svc in "${restarted[@]}"; do
-                    sv status "$svc" || true
+                for _ru_svc in $_ru_restarted; do
+                    sv status "$_ru_svc" || true
                 done
                 verify_runtime_maps
                 return 0
@@ -405,12 +464,15 @@ restart_ui() {
 
     if command -v killall >/dev/null 2>&1; then
         echo "未重启 runit 服务，可通过结束 QtCarServer 让系统自动拉起。"
-        read -r -p "执行 killall QtCarServer ? [y/N] " ans
-        if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
-            killall QtCarServer || true
-            echo "已发送结束信号，等待车机 UI 自动重启..."
-            return 0
-        fi
+        printf '执行 killall QtCarServer ? [y/N] '
+        read -r _ru_ans || _ru_ans=""
+        case "$_ru_ans" in
+            y|Y)
+                killall QtCarServer || true
+                echo "已发送结束信号，等待车机 UI 自动重启..."
+                return 0
+                ;;
+        esac
     fi
 
     echo "未自动重启。你可以手动执行 reboot 或长按方向盘双滚轮重启车机。"
@@ -422,26 +484,189 @@ usage() {
     echo "  status         - 查看当前 bind 挂载状态、偏移字节、开关状态及进程实际内存映射"
     echo "  patch          - [推荐/无损] 写入 $PATCH_DIR 副本 + mount --bind 覆盖（不动根分区），并开启 $FEATURE_NAME"
     echo "  patch-rw       - [持久化覆写] 挂载 / 为可写、备份至 $BACKUP_DIR 并原子替换原文件（重启后仍保留）"
-    echo "  enable-feature - 单独经 sdv 将 $FEATURE_NAME 设为 true 并回读校验"
+    echo "  enable-feature - 单独经 sdv 将 $FEATURE_NAME 设为 true 并经 ldvs 回读校验"
     echo "  restore        - 一键卸载 bind 挂载（若曾用 patch-rw 则从 $BACKUP_DIR 还原原文件）并恢复 $FEATURE_NAME"
     echo "  restart-ui     - 重启 qtcar / qtcar-vehicle 等相关服务并校验进程内存映射"
     exit 1
 }
 
-[[ $# -eq 1 ]] || usage
+# 检查单个偏移项
+inspect_one_offset() {
+    _ioo_name="$1"
+    _ioo_path="$2"
+    _ioo_hex="$3"
+    _ioo_dec="$4"
+
+    _ioo_size="$(trim "$(get_file_size "$_ioo_path")")"
+    if [ "$(( $_ioo_dec + 16 ))" -gt "$_ioo_size" ]; then
+        echo "[越界] $_ioo_name: 偏移 $_ioo_hex 超出文件大小 $_ioo_size" >&2
+        exit 1
+    fi
+
+    _ioo_b16="$(read_hex_bytes "$_ioo_path" "$_ioo_dec" 16)"
+    # shellcheck disable=SC2086
+    set -- $_ioo_b16
+    _ioo_b5="$1 $2 $3 $4 $5"
+
+    if [ "$_ioo_b5" = "$PATCH_HEX" ]; then
+        _ioo_status="已打补丁"
+    else
+        _ioo_status="未打补丁"
+        INSPECT_ALL_PATCHED=0
+    fi
+
+    if is_mounted "$_ioo_path"; then
+        if mount_has_noexec "$_ioo_path"; then
+            _ioo_mnt="[bind:noexec!]"
+        else
+            _ioo_mnt="[bind]"
+        fi
+    else
+        _ioo_mnt="[原件]"
+    fi
+
+    printf "[%s]%s %-6s @ %-10s: %s\n" "$_ioo_status" "$_ioo_mnt" "$_ioo_name" "$_ioo_hex" "$_ioo_b16"
+
+    if [ -z "$INSPECT_FIRST_B5" ]; then
+        INSPECT_FIRST_B5="$_ioo_b5"
+    elif [ "$_ioo_b5" != "$INSPECT_FIRST_B5" ]; then
+        INSPECT_ALL_SAME=0
+    fi
+}
+
+# 通用偏移读取与一致性检验（只读）
+inspect_offsets() {
+    echo ""
+    echo "=== 检查偏移处字节 ==="
+    INSPECT_FIRST_B5=""
+    INSPECT_ALL_SAME=1
+    INSPECT_ALL_PATCHED=1
+    INSPECT_IS_PADDING=0
+
+    inspect_one_offset "GUI" "$GUI_LIB" "$GUI_OFF_HEX" "$GUI_OFF_DEC"
+    inspect_one_offset "VAPI" "$VAPI_LIB" "$VAPI_OFF_HEX" "$VAPI_OFF_DEC"
+    inspect_one_offset "Server" "$SRV_BIN" "$SRV_OFF_HEX" "$SRV_OFF_DEC"
+
+    # 防误判：拒绝明显填充区字节
+    case "$INSPECT_FIRST_B5" in
+        "00 00 00 00 00"|"90 90 90 90 90"|"cc cc cc cc cc"|"ff ff ff ff ff")
+            INSPECT_IS_PADDING=1
+            ;;
+    esac
+}
+
+validate_before_patch() {
+    if [ "$INSPECT_IS_PADDING" -eq 1 ]; then
+        echo ""
+        echo "中止: 偏移处为填充字节 ($INSPECT_FIRST_B5)，绝非有效函数入口！未对系统做任何修改。" >&2
+        exit 1
+    fi
+    if [ "$INSPECT_ALL_SAME" -ne 1 ]; then
+        echo ""
+        echo "中止: 三个文件原字节不一致，大概率固件版本不匹配，未对系统做任何修改！" >&2
+        exit 1
+    fi
+    if [ -n "$EXPECTED_ORIG_B5" ] && [ "$INSPECT_FIRST_B5" != "$EXPECTED_ORIG_B5" ]; then
+        echo ""
+        echo "中止: 实际原字节 ($INSPECT_FIRST_B5) 与 EXPECTED_ORIG_B5 ($EXPECTED_ORIG_B5) 不一致！" >&2
+        exit 1
+    fi
+}
+
+# 准备并修补单个 bind 副本
+prepare_bind_copy() {
+    _pbc_name="$1"
+    _pbc_target="$2"
+    _pbc_copy="$3"
+    _pbc_perm="$4"
+    _pbc_hex="$5"
+    _pbc_dec="$6"
+
+    if [ -f "$_pbc_copy" ]; then
+        echo "  [叠加] 保留已有副本并叠加补丁: $_pbc_copy"
+    else
+        cp -f "$_pbc_target" "$_pbc_copy"
+        chmod "$_pbc_perm" "$_pbc_copy"
+        echo "  [新建] 已复制原件到副本: $_pbc_copy"
+    fi
+
+    write_patch_bytes "$_pbc_copy" "$_pbc_dec"
+    _pbc_verify="$(read_hex_bytes "$_pbc_copy" "$_pbc_dec" 5)"
+    if [ "$_pbc_verify" != "$PATCH_HEX" ]; then
+        echo "错误: 副本校验失败 ($_pbc_copy @ $_pbc_hex = $_pbc_verify)" >&2
+        exit 1
+    fi
+    printf "  [校验通过] %-6s -> %s @ %s = %s\n" "$_pbc_name" "$_pbc_copy" "$_pbc_hex" "$_pbc_verify"
+}
+
+# 执行单个 mount --bind 并校验 exec 权限与字节
+apply_bind_mount() {
+    _abm_name="$1"
+    _abm_target="$2"
+    _abm_copy="$3"
+    _abm_hex="$4"
+    _abm_dec="$5"
+
+    umount -l "$_abm_target" 2>/dev/null || true
+    mount --bind "$_abm_copy" "$_abm_target"
+    BIND_MOUNTED_LIST="$BIND_MOUNTED_LIST $_abm_target"
+
+    if ! mount -o remount,bind,exec,nosuid,nodev "$_abm_target" 2>/dev/null; then
+        mount -o remount,exec "$_abm_target" 2>/dev/null || true
+    fi
+
+    if mount_has_noexec "$_abm_target"; then
+        echo "错误: $_abm_target 挂载选项仍包含 noexec ($(get_mount_opts "$_abm_target"))，将导致无法加载执行！" >&2
+        exit 1
+    fi
+
+    _abm_live="$(read_hex_bytes "$_abm_target" "$_abm_dec" 5)"
+    if [ "$_abm_live" != "$PATCH_HEX" ]; then
+        echo "错误: 挂载后校验失败 ($_abm_target @ $_abm_hex = $_abm_live)" >&2
+        exit 1
+    fi
+    printf "  [MOUNT OK] %-6s -> %s (bind -> %s, exec OK)\n" "$_abm_name" "$_abm_target" "$_abm_copy"
+}
+
+# 持久化覆写单个目标文件
+apply_rw_patch() {
+    _arp_name="$1"
+    _arp_target="$2"
+    _arp_hex="$3"
+    _arp_dec="$4"
+
+    _arp_tmp="${_arp_target}.patched"
+    cp -a "$_arp_target" "$_arp_tmp"
+    write_patch_bytes "$_arp_tmp" "$_arp_dec"
+    _arp_vtmp="$(read_hex_bytes "$_arp_tmp" "$_arp_dec" 5)"
+    if [ "$_arp_vtmp" != "$PATCH_HEX" ]; then
+        rm -f "$_arp_tmp"
+        echo "错误: 副本校验失败 ($_arp_tmp @ $_arp_hex = $_arp_vtmp)" >&2
+        exit 1
+    fi
+    mv -f "$_arp_tmp" "$_arp_target"
+    _arp_vfin="$(read_hex_bytes "$_arp_target" "$_arp_dec" 5)"
+    if [ "$_arp_vfin" != "$PATCH_HEX" ]; then
+        echo "错误: 替换后校验失败 ($_arp_target @ $_arp_hex = $_arp_vfin)" >&2
+        exit 1
+    fi
+    printf "  [OK] %-6s -> %s @ %s = %s\n" "$_arp_name" "$_arp_target" "$_arp_hex" "$_arp_vfin"
+}
+
+[ "$#" -eq 1 ] || usage
 MODE="$1"
 
-if [[ "$(id -u)" -ne 0 ]]; then
+if [ "$(id -u)" -ne 0 ]; then
     echo "错误: 请使用 root 权限运行此脚本。" >&2
     exit 1
 fi
 
-if [[ "$MODE" == "restart-ui" ]]; then
+if [ "$MODE" = "restart-ui" ]; then
     restart_ui
     exit 0
 fi
 
-if [[ "$MODE" == "enable-feature" ]]; then
+if [ "$MODE" = "enable-feature" ]; then
     set_feature_flag "true"
     exit $?
 fi
@@ -453,9 +678,9 @@ GUI_PATCH="$PATCH_DIR/libGUI.patch"
 VAPI_PATCH="$PATCH_DIR/libVAPI.patch"
 SRV_PATCH="$PATCH_DIR/QtCarServer.patch"
 
-GUI_OFF_DEC=$((GUI_OFF_HEX))
-VAPI_OFF_DEC=$((VAPI_OFF_HEX))
-SRV_OFF_DEC=$((SRV_OFF_HEX))
+GUI_OFF_DEC="$(( $GUI_OFF_HEX ))"
+VAPI_OFF_DEC="$(( $VAPI_OFF_HEX ))"
+SRV_OFF_DEC="$(( $SRV_OFF_HEX ))"
 
 echo ""
 echo "目标文件:"
@@ -465,90 +690,20 @@ echo "  Server : $SRV_BIN @ $SRV_OFF_HEX ($SRV_OFF_DEC)"
 
 check_elf_and_libs "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"
 
-# 通用偏移读取与一致性检验（只读）
-inspect_offsets() {
-    local names=("GUI" "VAPI" "Server")
-    local paths=("$GUI_LIB" "$VAPI_LIB" "$SRV_BIN")
-    local hex_offs=("$GUI_OFF_HEX" "$VAPI_OFF_HEX" "$SRV_OFF_HEX")
-    local dec_offs=("$GUI_OFF_DEC" "$VAPI_OFF_DEC" "$SRV_OFF_DEC")
-
-    echo ""
-    echo "=== 检查偏移处字节 ==="
-    INSPECT_FIRST_B5=""
-    INSPECT_ALL_SAME=1
-    INSPECT_ALL_PATCHED=1
-    INSPECT_IS_PADDING=0
-
-    local i size b16 b5 status mnt_tag
-    for i in 0 1 2; do
-        size="$(trim "$(get_file_size "${paths[$i]}")")"
-        if (( dec_offs[i] + 16 > size )); then
-            echo "[越界] ${names[$i]}: 偏移 ${hex_offs[$i]} 超出文件大小 $size" >&2
-            exit 1
-        fi
-        b16="$(read_hex_bytes "${paths[$i]}" "${dec_offs[$i]}" 16)"
-        set -- $b16
-        b5="$1 $2 $3 $4 $5"
-        if [[ "$b5" == "$PATCH_HEX" ]]; then
-            status="已打补丁"
-        else
-            status="未打补丁"
-            INSPECT_ALL_PATCHED=0
-        fi
-        if is_mounted "${paths[$i]}"; then
-            mnt_tag="[bind]"
-        else
-            mnt_tag="[原件]"
-        fi
-        printf "[%s]%s %-6s @ %-10s: %s\n" "$status" "$mnt_tag" "${names[$i]}" "${hex_offs[$i]}" "$b16"
-
-        if [[ -z "$INSPECT_FIRST_B5" ]]; then
-            INSPECT_FIRST_B5="$b5"
-        elif [[ "$b5" != "$INSPECT_FIRST_B5" ]]; then
-            INSPECT_ALL_SAME=0
-        fi
-    done
-
-    # 防误判：拒绝明显填充区字节
-    case "$INSPECT_FIRST_B5" in
-        "00 00 00 00 00"|"90 90 90 90 90"|"cc cc cc cc cc"|"ff ff ff ff ff")
-            INSPECT_IS_PADDING=1
-            ;;
-    esac
-}
-
-validate_before_patch() {
-    if [[ "$INSPECT_IS_PADDING" -eq 1 ]]; then
-        echo ""
-        echo "中止: 偏移处为填充字节 ($INSPECT_FIRST_B5)，绝非有效函数入口！未对系统做任何修改。" >&2
-        exit 1
-    fi
-    if [[ "$INSPECT_ALL_SAME" -ne 1 ]]; then
-        echo ""
-        echo "中止: 三个文件原字节不一致，大概率固件版本不匹配，未对系统做任何修改！" >&2
-        exit 1
-    fi
-    if [[ -n "$EXPECTED_ORIG_B5" && "$INSPECT_FIRST_B5" != "$EXPECTED_ORIG_B5" ]]; then
-        echo ""
-        echo "中止: 实际原字节 ($INSPECT_FIRST_B5) 与 EXPECTED_ORIG_B5 ($EXPECTED_ORIG_B5) 不一致！" >&2
-        exit 1
-    fi
-}
-
 case "$MODE" in
     check)
         inspect_offsets
-        if [[ "$INSPECT_ALL_PATCHED" -eq 1 ]]; then
+        if [ "$INSPECT_ALL_PATCHED" -eq 1 ]; then
             echo ""
             echo "结论: 三个文件均已写入目标补丁 ($PATCH_HEX)。"
-        elif [[ "$INSPECT_IS_PADDING" -eq 1 ]]; then
+        elif [ "$INSPECT_IS_PADDING" -eq 1 ]; then
             echo ""
             echo "警告: 偏移处为填充字节 ($INSPECT_FIRST_B5)！请勿打补丁，固件版本不匹配。" >&2
             exit 2
-        elif [[ "$INSPECT_ALL_SAME" -eq 1 ]]; then
+        elif [ "$INSPECT_ALL_SAME" -eq 1 ]; then
             echo ""
             echo "结论: 三个文件前 5 字节完全一致 ($INSPECT_FIRST_B5)，满足补丁前置条件。"
-            if [[ -n "$EXPECTED_ORIG_B5" && "$INSPECT_FIRST_B5" != "$EXPECTED_ORIG_B5" ]]; then
+            if [ -n "$EXPECTED_ORIG_B5" ] && [ "$INSPECT_FIRST_B5" != "$EXPECTED_ORIG_B5" ]; then
                 echo "警告: 与指定的 EXPECTED_ORIG_B5 ($EXPECTED_ORIG_B5) 不匹配！" >&2
                 exit 2
             fi
@@ -570,7 +725,7 @@ case "$MODE" in
     patch)
         # 默认推荐模式：不挂载 / 为可写，仅修改 $PATCH_DIR 副本并 mount --bind
         inspect_offsets
-        if [[ "$INSPECT_ALL_PATCHED" -eq 1 ]]; then
+        if [ "$INSPECT_ALL_PATCHED" -eq 1 ]; then
             echo ""
             echo "三个目标当前均已生效 ($PATCH_HEX)，跳过二进制写入，检查功能开关..."
             set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
@@ -580,11 +735,12 @@ case "$MODE" in
         validate_before_patch
 
         echo ""
-        echo "模式: 无损 mount --bind（不动 /usr 原厂文件，重启/断电后自动还原）"
+        echo "模式: 无损 mount --bind（不动 /usr 原厂文件；重启/断电后二进制挂载失效，但 sdv 开关会持久保留）"
         echo "副本目录: $PATCH_DIR（若已有副本则叠加写入，与同目录其他补丁共存）"
         echo "三处原字节一致: $INSPECT_FIRST_B5 -> 将替换为: $PATCH_HEX"
-        read -r -p "确认继续？输入 yes 确认: " ans
-        if [[ "$ans" != "yes" ]]; then
+        printf '确认继续？输入 yes 确认: '
+        read -r ans || ans=""
+        if [ "$ans" != "yes" ]; then
             echo "已取消（未对系统做任何修改）。"
             exit 0
         fi
@@ -592,50 +748,19 @@ case "$MODE" in
         echo ""
         echo "=== 1. 准备 $PATCH_DIR 副本并写入补丁 ==="
         mkdir -p "$PATCH_DIR"
-
-        names=("GUI" "VAPI" "Server")
-        paths=("$GUI_LIB" "$VAPI_LIB" "$SRV_BIN")
-        copies=("$GUI_PATCH" "$VAPI_PATCH" "$SRV_PATCH")
-        perms=("644" "644" "755")
-        hex_offs=("$GUI_OFF_HEX" "$VAPI_OFF_HEX" "$SRV_OFF_HEX")
-        dec_offs=("$GUI_OFF_DEC" "$VAPI_OFF_DEC" "$SRV_OFF_DEC")
-
-        for i in 0 1 2; do
-            target="${paths[$i]}"
-            copy="${copies[$i]}"
-            if [[ -f "$copy" ]]; then
-                echo "  [叠加] 保留已有副本并叠加补丁: $copy"
-            else
-                cp -f "$target" "$copy"
-                chmod "${perms[$i]}" "$copy"
-                echo "  [新建] 已复制原件到副本: $copy"
-            fi
-
-            write_patch_bytes "$copy" "${dec_offs[$i]}"
-            verify_copy="$(read_hex_bytes "$copy" "${dec_offs[$i]}" 5)"
-            if [[ "$verify_copy" != "$PATCH_HEX" ]]; then
-                echo "错误: 副本校验失败 ($copy @ ${hex_offs[$i]} = $verify_copy)" >&2
-                exit 1
-            fi
-            printf "  [校验通过] %-6s -> %s @ %s = %s\n" "${names[$i]}" "$copy" "${hex_offs[$i]}" "$verify_copy"
-        done
+        prepare_bind_copy "GUI" "$GUI_LIB" "$GUI_PATCH" "644" "$GUI_OFF_HEX" "$GUI_OFF_DEC"
+        prepare_bind_copy "VAPI" "$VAPI_LIB" "$VAPI_PATCH" "644" "$VAPI_OFF_HEX" "$VAPI_OFF_DEC"
+        prepare_bind_copy "Server" "$SRV_BIN" "$SRV_PATCH" "755" "$SRV_OFF_HEX" "$SRV_OFF_DEC"
 
         echo ""
-        echo "=== 2. 执行 mount --bind 并放开 exec 权限 ==="
-        for i in 0 1 2; do
-            target="${paths[$i]}"
-            copy="${copies[$i]}"
-            umount -l "$target" 2>/dev/null || true
-            mount --bind "$copy" "$target"
-            mount -o remount,bind,exec,nosuid,nodev "$target" 2>/dev/null || true
-
-            verify_live="$(read_hex_bytes "$target" "${dec_offs[$i]}" 5)"
-            if [[ "$verify_live" != "$PATCH_HEX" ]]; then
-                echo "错误: 挂载后校验失败 ($target @ ${hex_offs[$i]} = $verify_live)" >&2
-                exit 1
-            fi
-            printf "  [MOUNT OK] %-6s -> %s (bind -> %s)\n" "${names[$i]}" "$target" "$copy"
-        done
+        echo "=== 2. 执行 mount --bind 并校验 exec 权限（任一失败自动全量回滚）==="
+        BIND_MOUNTED_LIST=""
+        trap 'rollback_bind_mounts' EXIT INT TERM
+        apply_bind_mount "GUI" "$GUI_LIB" "$GUI_PATCH" "$GUI_OFF_HEX" "$GUI_OFF_DEC"
+        apply_bind_mount "VAPI" "$VAPI_LIB" "$VAPI_PATCH" "$VAPI_OFF_HEX" "$VAPI_OFF_DEC"
+        apply_bind_mount "Server" "$SRV_BIN" "$SRV_PATCH" "$SRV_OFF_HEX" "$SRV_OFF_DEC"
+        trap - EXIT INT TERM
+        BIND_MOUNTED_LIST=""
 
         echo "=== 3. 写入功能开关并回读校验 ==="
         set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
@@ -644,13 +769,13 @@ case "$MODE" in
         echo ""
         echo "=== 全部完成（无损 bind 模式）==="
         echo "下一步: 运行 $0 restart-ui 使补丁与开关生效。"
-        echo "提示: 重启/断电后 bind 挂载会自动消失；如需重启后仍保留，请自行在开机脚本中重新执行 bind，或使用 patch-rw 模式。"
+        echo "提示: 重启/断电后 bind 挂载会自动失效（二进制回到原厂），但 $FEATURE_NAME 开关仍会持久保留；如需一并还原开关请运行 $0 restore。"
         ;;
 
     patch-rw)
         # 持久化覆写模式：挂载根分区可写并原子替换原文件
         inspect_offsets
-        if [[ "$INSPECT_ALL_PATCHED" -eq 1 ]]; then
+        if [ "$INSPECT_ALL_PATCHED" -eq 1 ]; then
             echo ""
             echo "三个文件均已打过补丁，跳过二进制写入，直接检查/写入功能开关..."
             set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
@@ -661,16 +786,17 @@ case "$MODE" in
         echo ""
         echo "警告: patch-rw 将挂载根分区 / 为可写并直接替换 /usr 下的原厂文件！"
         echo "三处原字节一致: $INSPECT_FIRST_B5 -> 将替换为: $PATCH_HEX"
-        read -r -p "确认继续持久化覆写并开启 $FEATURE_NAME？输入 yes 确认: " ans
-        if [[ "$ans" != "yes" ]]; then
+        printf '确认继续持久化覆写并开启 %s？输入 yes 确认: ' "$FEATURE_NAME"
+        read -r ans || ans=""
+        if [ "$ans" != "yes" ]; then
             echo "已取消（未对系统做任何修改）。"
             exit 0
         fi
 
         # 若此前有 bind 挂载，先卸载以免覆盖错误对象
-        for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
-            if is_mounted "$f"; then
-                umount -l "$f" 2>/dev/null || true
+        for _f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+            if is_mounted "$_f"; then
+                umount -l "$_f" 2>/dev/null || true
             fi
         done
 
@@ -680,41 +806,20 @@ case "$MODE" in
 
         echo "=== 2. 备份原文件到 $BACKUP_DIR ==="
         mkdir -p "$BACKUP_DIR"
-        for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
-            base="${f##*/}"
-            if [[ ! -f "$BACKUP_DIR/$base" ]]; then
-                cp -a "$f" "$BACKUP_DIR/$base"
-                echo "  已备份: $BACKUP_DIR/$base"
+        for _f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+            _base="${_f##*/}"
+            if [ ! -f "$BACKUP_DIR/$_base" ]; then
+                cp -a "$_f" "$BACKUP_DIR/$_base"
+                echo "  已备份: $BACKUP_DIR/$_base"
             else
-                echo "  保留已有备份: $BACKUP_DIR/$base"
+                echo "  保留已有备份: $BACKUP_DIR/$_base"
             fi
         done
 
         echo "=== 3. 修改副本、校验并原子替换 ==="
-        names=("GUI" "VAPI" "Server")
-        paths=("$GUI_LIB" "$VAPI_LIB" "$SRV_BIN")
-        hex_offs=("$GUI_OFF_HEX" "$VAPI_OFF_HEX" "$SRV_OFF_HEX")
-        dec_offs=("$GUI_OFF_DEC" "$VAPI_OFF_DEC" "$SRV_OFF_DEC")
-
-        for i in 0 1 2; do
-            target="${paths[$i]}"
-            tmp="${target}.patched"
-            cp -a "$target" "$tmp"
-            write_patch_bytes "$tmp" "${dec_offs[$i]}"
-            verify_tmp="$(read_hex_bytes "$tmp" "${dec_offs[$i]}" 5)"
-            if [[ "$verify_tmp" != "$PATCH_HEX" ]]; then
-                rm -f "$tmp"
-                echo "错误: 副本校验失败 ($tmp @ ${hex_offs[$i]} = $verify_tmp)" >&2
-                exit 1
-            fi
-            mv -f "$tmp" "$target"
-            verify_final="$(read_hex_bytes "$target" "${dec_offs[$i]}" 5)"
-            if [[ "$verify_final" != "$PATCH_HEX" ]]; then
-                echo "错误: 替换后校验失败 ($target @ ${hex_offs[$i]} = $verify_final)" >&2
-                exit 1
-            fi
-            printf "  [OK] %-6s -> %s @ %s = %s\n" "${names[$i]}" "$target" "${hex_offs[$i]}" "$verify_final"
-        done
+        apply_rw_patch "GUI" "$GUI_LIB" "$GUI_OFF_HEX" "$GUI_OFF_DEC"
+        apply_rw_patch "VAPI" "$VAPI_LIB" "$VAPI_OFF_HEX" "$VAPI_OFF_DEC"
+        apply_rw_patch "Server" "$SRV_BIN" "$SRV_OFF_HEX" "$SRV_OFF_DEC"
 
         echo "=== 4. 写入功能开关并回读校验 ==="
         set_feature_flag "true" || echo "  [提示] 请手动检查 $FEATURE_NAME 是否已开启。"
@@ -728,50 +833,52 @@ case "$MODE" in
     restore)
         echo ""
         echo "=== 1. 卸载活跃的 bind 挂载（如有）==="
-        unmounted_any=0
-        for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
-            if is_mounted "$f"; then
-                umount -l "$f"
-                echo "  [已卸载 bind] $f"
-                unmounted_any=1
+        _unmounted_any=0
+        for _f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+            if is_mounted "$_f"; then
+                umount -l "$_f"
+                echo "  [已卸载 bind] $_f"
+                _unmounted_any=1
             fi
         done
-        if [[ "$unmounted_any" -eq 0 ]]; then
+        if [ "$_unmounted_any" -eq 0 ]; then
             echo "  未检测到活跃的 bind 挂载。"
         fi
 
         # 仅当存在 patch-rw 备份文件时才挂载根分区可写并还原
-        need_rw_restore=0
-        for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
-            base="${f##*/}"
-            if [[ -f "$BACKUP_DIR/$base" ]]; then
-                need_rw_restore=1
+        _need_rw_restore=0
+        for _f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+            _base="${_f##*/}"
+            if [ -f "$BACKUP_DIR/$_base" ]; then
+                _need_rw_restore=1
                 break
             fi
         done
 
-        if [[ "$need_rw_restore" -eq 1 ]]; then
+        if [ "$_need_rw_restore" -eq 1 ]; then
             echo ""
             echo "=== 2. 检测到 $BACKUP_DIR 备份，还原原厂文件 ==="
             mount -o remount,rw /
-            for f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
-                base="${f##*/}"
-                bak="$BACKUP_DIR/$base"
-                if [[ -f "$bak" ]]; then
-                    cp -a "$bak" "${f}.restore"
-                    mv -f "${f}.restore" "$f"
-                    echo "  [已还原] $f"
+            for _f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
+                _base="${_f##*/}"
+                _bak="$BACKUP_DIR/$_base"
+                if [ -f "$_bak" ]; then
+                    cp -a "$_bak" "${_f}.restore"
+                    mv -f "${_f}.restore" "$_f"
+                    echo "  [已还原] $_f"
                 fi
             done
         fi
 
-        if [[ -f "$FEATURE_ORIG_FILE" ]]; then
-            orig_raw="$(trim "$(< "$FEATURE_ORIG_FILE")")"
-            orig_feat="${orig_raw##* }"
-            if [[ -n "$orig_feat" ]]; then
+        if [ -f "$FEATURE_ORIG_FILE" ]; then
+            _orig_line=""
+            IFS= read -r _orig_line < "$FEATURE_ORIG_FILE" || true
+            _orig_raw="$(trim "$_orig_line")"
+            _orig_feat="${_orig_raw##* }"
+            if [ -n "$_orig_feat" ]; then
                 echo ""
-                echo "=== 还原功能开关 $FEATURE_NAME -> $orig_feat ==="
-                set_feature_flag "$orig_feat" || true
+                echo "=== 还原功能开关 $FEATURE_NAME -> $_orig_feat ==="
+                set_feature_flag "$_orig_feat" || true
             fi
         fi
 
