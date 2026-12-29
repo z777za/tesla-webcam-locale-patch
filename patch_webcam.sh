@@ -1,11 +1,13 @@
 #!/bin/sh
 set -eu
 
-# Tesla MCU3 (r211 / 2026.2.11 / AMD Ryzen x86-64) P12 远程实时摄像头无损补丁脚本
+# Tesla MCU3 (r211 / 2026.2.11 / AMD Ryzen x86-64) P12 无损补丁脚本
+# 补丁范围：远程实时摄像头（15 点）+ 自动换挡 VAPI 侧（2 点）+ AP 速度限制（2 点），共 19 点
 # 纯 POSIX /bin/sh：不挂载根分区可写、不动 /usr 原件、不改任何 DataValue/ConfigValue
-# 用法：sh patch_webcam.sh        （交互输入 1 修改 / 2 还原）
+# 用法：sh patch_webcam.sh        （交互输入 1 修改 / 2 还原 / 3 还原并清理副本）
 #       sh patch_webcam.sh 1      （直接执行全套修改流程）
-#       sh patch_webcam.sh 2      （直接执行全套还原流程）
+#       sh patch_webcam.sh 2      （直接执行全套还原流程，保留副本）
+#       sh patch_webcam.sh 3      （直接执行全套还原并删除副本）
 
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/tesla/bin:/usr/tesla/UI/bin"
 export PATH
@@ -16,7 +18,7 @@ GUI_LIB="/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0"
 VAPI_LIB="/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0"
 SRV_BIN="/usr/tesla/UI/bin/QtCarServer"
 
-# P12 2026.2.11 基线（大小 + 原厂/补丁 SHA-256）
+# P12 2026.2.11 基线（大小 + 原厂/纯摄像头补丁 SHA-256）
 P12_GUI_SIZE="77012104"
 P12_GUI_ORIG_SHA="617b909e03160bc00c3cc45a8463d74581f68053bcf5fbe64e108b234293e8ae"
 P12_GUI_PATCH_SHA="e3f93941a133a3bb7496b4230bd7706eb3474a29be3a9cc1adba4917022e604b"
@@ -29,7 +31,10 @@ P12_SRV_SIZE="24895720"
 P12_SRV_ORIG_SHA="d8edbe6c73f59e4ef3f9233fe0d341ff4a83d245be94674713d115d8583792ee"
 P12_SRV_PATCH_SHA="2cfa7743a8f40126fcd32f9badfa0061d3af887c9b1a67e5af941c4cc68cb76c"
 
-# P12 2026.2.11 全部 15 个补丁点（编号 目标 偏移 原厂字节 补丁字节 符号）
+# 全部 19 个补丁点（编号 目标 偏移 原厂字节 补丁字节 符号）
+# 1-15: 远程实时摄像头（GUI/VAPI/Server）
+# 16-17: 自动换挡（VAPI 侧 2 处，函数体 ret 1）
+# 18-19: AP 速度限制（VAPI 侧 2 处，位恒 1 / 恒 0）
 P12_POINTS='
 1  GUI    59454320 55534883ec28 b001c3909090 hasWebcamCapabilities
 2  GUI    59416519 7527         eb27         hasMobileDashcamViewer
@@ -46,11 +51,20 @@ P12_POINTS='
 13 Server 13091488 5553488d3557 b001c3909090 webcamEnabled
 14 Server 13048071 7527         eb27         hasMobileDashcamViewer
 15 Server 13048224 5553488d35f7 b001c3909090 mobileDashcamViewerEnabled
+16 VAPI   7559456  4883ec08     b001c390     autoShiftVapi1
+17 VAPI   7559504  55534883     b001c390     autoShiftVapi2
+18 VAPI   7900101  83e07f       83c880       apSpeedLimitBit1
+19 VAPI   7932238  83e001       31c090       apSpeedLimitBit0
 '
 
 BYTE_ENGINE=""
 OD_HAS_SEEK=0
+STAGE_FILES=""
 BIND_MOUNTED_LIST=""
+P_TOTAL=0
+P_ORIG=0
+P_PATCHED=0
+P_BAD=0
 CR="$(printf '\r')"
 TAB="$(printf '\t')"
 
@@ -86,7 +100,7 @@ hex_to_oct() {
 }
 
 init_env() {
-    for _t in id mkdir cp chmod mount umount sync grep; do
+    for _t in id mkdir cp mv rm chmod mount umount sync grep; do
         if ! command -v "$_t" >/dev/null 2>&1; then
             echo "错误: 缺少必需工具: $_t" >&2
             exit 1
@@ -115,6 +129,10 @@ init_env() {
     GUI_PATCH="$PATCH_DIR/libGUI.patch"
     VAPI_PATCH="$PATCH_DIR/libVAPI.patch"
     SRV_PATCH="$PATCH_DIR/QtCarServer.patch"
+
+    GUI_STAGE="${GUI_PATCH}.tmp.$$"
+    VAPI_STAGE="${VAPI_PATCH}.tmp.$$"
+    SRV_STAGE="${SRV_PATCH}.tmp.$$"
 }
 
 get_file_size() {
@@ -140,6 +158,31 @@ with open(sys.argv[1], "rb") as f:
 print(h.hexdigest())
 PYEOF
     fi
+}
+
+check_disk_space() {
+    _dir="$1"; _need_kb="$2"
+    _avail_kb=""
+    if [ "$BYTE_ENGINE" = "python3" ]; then
+        _avail_kb="$(python3 -c 'import os,sys; s=os.statvfs(sys.argv[1]); print((s.f_bavail*s.f_frsize)//1024)' "$_dir" 2>/dev/null || true)"
+    elif command -v df >/dev/null 2>&1; then
+        _avail_kb="$(df -Pk "$_dir" 2>/dev/null | {
+            IFS= read -r _hdr || exit 0
+            read -r _fs _blk _used _avail _cap _mnt || exit 0
+            printf '%s' "$_avail"
+        })"
+    fi
+    case "$_avail_kb" in
+        ''|*[!0-9]*)
+            echo "  [提示] 无法检测 $_dir 可用空间，跳过空间检查。"
+            return 0
+            ;;
+    esac
+    if [ "$_avail_kb" -lt "$_need_kb" ]; then
+        echo "错误: $_dir 所在分区可用空间不足 (可用=$(( _avail_kb / 1024 )) MiB, 至少需要=$(( _need_kb / 1024 )) MiB)！" >&2
+        exit 1
+    fi
+    echo "  [空间 OK] $_dir 可用 $(( _avail_kb / 1024 )) MiB"
 }
 
 read_hex() {
@@ -202,11 +245,31 @@ mount_has_noexec() {
     esac
 }
 
-rollback_bind_mounts() {
+umount_all() {
+    _ua_target="$1"
+    _ua_tries=0
+    while is_mounted "$_ua_target" && [ "$_ua_tries" -lt 10 ]; do
+        umount -l "$_ua_target" 2>/dev/null || break
+        _ua_tries="$(( _ua_tries + 1 ))"
+    done
+    if is_mounted "$_ua_target"; then
+        echo "错误: 无法彻底卸载 $_ua_target（可能存在异常叠挂）！" >&2
+        return 1
+    fi
+    return 0
+}
+
+cleanup_on_abort() {
+    if [ -n "$STAGE_FILES" ]; then
+        for _sf in $STAGE_FILES; do
+            rm -f "$_sf" 2>/dev/null || true
+        done
+        STAGE_FILES=""
+    fi
     if [ -n "$BIND_MOUNTED_LIST" ]; then
         echo "  [自动回滚] 挂载或校验失败，正在卸载本次已挂载项..." >&2
         for _t in $BIND_MOUNTED_LIST; do
-            umount -l "$_t" 2>/dev/null || true
+            umount_all "$_t" 2>/dev/null || true
             echo "  [已卸载] $_t" >&2
         done
         BIND_MOUNTED_LIST=""
@@ -246,19 +309,20 @@ tag_to_path() {
     esac
 }
 
-tag_to_copy() {
+tag_to_stage() {
     case "$1" in
-        GUI)    printf '%s' "$GUI_PATCH" ;;
-        VAPI)   printf '%s' "$VAPI_PATCH" ;;
-        Server) printf '%s' "$SRV_PATCH" ;;
+        GUI)    printf '%s' "$GUI_STAGE" ;;
+        VAPI)   printf '%s' "$VAPI_STAGE" ;;
+        Server) printf '%s' "$SRV_STAGE" ;;
     esac
 }
 
-# 校验全部 15 个点（任一点既非原厂又非补丁则立即报错中止）
+# 校验全部补丁点（任一点既非原厂又非补丁则立即报错中止）
 inspect_points() {
-    P_ORIG=0; P_PATCHED=0; P_BAD=0
+    P_TOTAL=0; P_ORIG=0; P_PATCHED=0; P_BAD=0
     while read -r _id _tag _off _orig _patch _sym; do
         [ -n "${_id:-}" ] || continue
+        P_TOTAL="$(( P_TOTAL + 1 ))"
         _p="$(tag_to_path "$_tag")"
         _len="$(( ${#_orig} / 2 ))"
         _cur="$(read_hex "$_p" "$_off" "$_len")"
@@ -273,15 +337,18 @@ inspect_points() {
     done <<EOF
 $P12_POINTS
 EOF
-    echo "  15 点校验: 原厂=$P_ORIG | 已补丁=$P_PATCHED | 不匹配=$P_BAD"
+    echo "  ${P_TOTAL} 点校验: 原厂=$P_ORIG | 已补丁=$P_PATCHED | 不匹配=$P_BAD"
     if [ "$P_BAD" -ne 0 ]; then
-        echo "错误: 存在不匹配补丁点，固件版本不符，已中止（未对系统做任何修改）！" >&2
+        echo "错误: 存在不匹配补丁点，固件版本或偏移不符，已中止（未对系统做任何修改）！" >&2
         exit 1
     fi
 }
 
-prepare_copy() {
-    _src="$1"; _dst="$2"
+# 复制到同分区临时新文件（避免原地修改正在被 mmap 挂载的副本）
+prepare_stage() {
+    _src="$1"; _dst="$2"; _stg="$3"
+    _base="$_src"
+    _mode="新建副本"
     if [ -f "$_dst" ]; then
         _ssz="$(trim "$(get_file_size "$_src")")"
         _dsz="$(trim "$(get_file_size "$_dst")")"
@@ -289,22 +356,28 @@ prepare_copy() {
             echo "错误: 已有副本 $_dst 大小 ($_dsz) 与当前原件 ($_ssz) 不符，请先删除旧副本后重试！" >&2
             exit 1
         fi
-        echo "  [复用叠加] $_dst"
-    else
-        cp -f "$_src" "$_dst"
-        echo "  [新建副本] $_dst"
+        _base="$_dst"
+        _mode="复用叠加"
     fi
-    chmod 755 "$_dst"
+    STAGE_FILES="$STAGE_FILES $_stg"
+    cp -f "$_base" "$_stg"
+    chmod 755 "$_stg"
+    echo "  [${_mode} -> 临时文件] $_stg"
 }
 
 bind_one() {
     _bo_name="$1"; _bo_target="$2"; _bo_copy="$3"
-    umount -l "$_bo_target" 2>/dev/null || true
+    umount_all "$_bo_target"
     mount --bind "$_bo_copy" "$_bo_target"
     BIND_MOUNTED_LIST="$BIND_MOUNTED_LIST $_bo_target"
-    if ! mount -o remount,bind,exec,nosuid,nodev "$_bo_target" 2>/dev/null; then
-        mount -o remount,exec "$_bo_target" 2>/dev/null || true
+
+    # 优先以只读+可执行+nosuid+nodev 重挂（所有回退均严格保留 bind 标志）
+    if ! mount -o remount,bind,ro,exec,nosuid,nodev "$_bo_target" 2>/dev/null; then
+        if ! mount -o remount,bind,exec,nosuid,nodev "$_bo_target" 2>/dev/null; then
+            mount -o remount,bind,exec "$_bo_target" 2>/dev/null || true
+        fi
     fi
+
     if mount_has_noexec "$_bo_target"; then
         echo "错误: $_bo_target 仍带 noexec ($(get_mount_opts "$_bo_target"))，无法加载执行！" >&2
         exit 1
@@ -315,7 +388,7 @@ bind_one() {
         echo "错误: $_bo_target 挂载后 SHA256 与副本不一致！" >&2
         exit 1
     fi
-    printf "  [MOUNT OK] %-6s -> %s (exec OK)\n" "$_bo_name" "$_bo_target"
+    printf "  [MOUNT OK] %-6s -> %s (%s)\n" "$_bo_name" "$_bo_target" "$(get_mount_opts "$_bo_target")"
 }
 
 restart_services() {
@@ -387,20 +460,21 @@ verify_status() {
 }
 
 # =====================================================================
-# 流程 1：全套无损修改（校验 → 副本打补丁 → 原子挂载 → 重启服务 → 验证）
+# 流程 1：全套无损修改（校验 → 临时副本打补丁 → 原子替换 → 安全挂载 → 重启验证）
 # =====================================================================
 run_apply() {
     echo ""
-    echo ">>> 启动全套修改流程 (P12 2026.2.11 · 3 文件 15 点无损 bind) <<<"
-    echo "=== 1/4 校验原厂架构、大小与 15 个补丁点 ==="
+    echo ">>> 启动全套修改流程 (P12 2026.2.11 · 3 文件 19 点无损 bind) <<<"
+    echo "=== 1/4 校验原厂架构、大小与全部补丁点 ==="
     check_one_file "GUI"    "$GUI_LIB"  "$P12_GUI_SIZE"  "$P12_GUI_ORIG_SHA"  "$P12_GUI_PATCH_SHA"
     check_one_file "VAPI"   "$VAPI_LIB" "$P12_VAPI_SIZE" "$P12_VAPI_ORIG_SHA" "$P12_VAPI_PATCH_SHA"
     check_one_file "Server" "$SRV_BIN"  "$P12_SRV_SIZE"  "$P12_SRV_ORIG_SHA"  "$P12_SRV_PATCH_SHA"
     inspect_points
 
-    if [ "$P_PATCHED" -eq 15 ] && is_mounted "$GUI_LIB" && is_mounted "$VAPI_LIB" && is_mounted "$SRV_BIN" \
+    if [ "$P_PATCHED" -eq "$P_TOTAL" ] && [ "$P_TOTAL" -gt 0 ] \
+       && is_mounted "$GUI_LIB" && is_mounted "$VAPI_LIB" && is_mounted "$SRV_BIN" \
        && ! mount_has_noexec "$GUI_LIB" && ! mount_has_noexec "$VAPI_LIB" && ! mount_has_noexec "$SRV_BIN"; then
-        echo "  所有 15 个补丁点与 bind 挂载均已生效，直接执行服务与状态检查。"
+        echo "  所有 ${P_TOTAL} 个补丁点与 bind 挂载均已生效，直接执行服务与状态检查。"
         restart_services
         verify_status
         echo ""
@@ -408,23 +482,29 @@ run_apply() {
         return 0
     fi
 
-    echo "=== 2/4 准备 $PATCH_DIR 副本 (chmod 755) 并写入 15 个补丁点 ==="
+    echo "=== 2/4 检查空间、准备临时副本并写入 ${P_TOTAL} 个补丁点 ==="
     mkdir -p "$PATCH_DIR"
-    prepare_copy "$GUI_LIB"  "$GUI_PATCH"
-    prepare_copy "$VAPI_LIB" "$VAPI_PATCH"
-    prepare_copy "$SRV_BIN"  "$SRV_PATCH"
+    check_disk_space "$PATCH_DIR" 153600
+
+    STAGE_FILES=""
+    BIND_MOUNTED_LIST=""
+    trap 'cleanup_on_abort' EXIT INT TERM
+
+    prepare_stage "$GUI_LIB"  "$GUI_PATCH"  "$GUI_STAGE"
+    prepare_stage "$VAPI_LIB" "$VAPI_PATCH" "$VAPI_STAGE"
+    prepare_stage "$SRV_BIN"  "$SRV_PATCH"  "$SRV_STAGE"
 
     while read -r _id _tag _off _orig _patch _sym; do
         [ -n "${_id:-}" ] || continue
-        _dst="$(tag_to_copy "$_tag")"
+        _stg="$(tag_to_stage "$_tag")"
         _len="$(( ${#_patch} / 2 ))"
-        _bef="$(read_hex "$_dst" "$_off" "$_len")"
+        _bef="$(read_hex "$_stg" "$_off" "$_len")"
         if [ "$_bef" != "$_orig" ] && [ "$_bef" != "$_patch" ]; then
-            echo "错误: 副本点位 #$_id ($_sym) 字节异常: $_bef" >&2
+            echo "错误: 临时副本点位 #$_id ($_sym) 字节异常: $_bef" >&2
             exit 1
         fi
-        write_hex "$_dst" "$_off" "$_patch"
-        _aft="$(read_hex "$_dst" "$_off" "$_len")"
+        write_hex "$_stg" "$_off" "$_patch"
+        _aft="$(read_hex "$_stg" "$_off" "$_len")"
         if [ "$_aft" != "$_patch" ]; then
             echo "错误: 写入校验失败 #$_id ($_sym): 实际=$_aft 期望=$_patch" >&2
             exit 1
@@ -432,11 +512,13 @@ run_apply() {
     done <<EOF
 $P12_POINTS
 EOF
-    echo "  15 个补丁点全部写入并逐点校验通过。"
+    echo "  ${P_TOTAL} 个补丁点全部写入临时文件并逐点校验通过，执行原子替换..."
+    mv -f "$GUI_STAGE"  "$GUI_PATCH"
+    mv -f "$VAPI_STAGE" "$VAPI_PATCH"
+    mv -f "$SRV_STAGE"  "$SRV_PATCH"
+    STAGE_FILES=""
 
     echo "=== 3/4 执行 mount --bind 并放开 exec（失败自动回滚）==="
-    BIND_MOUNTED_LIST=""
-    trap 'rollback_bind_mounts' EXIT INT TERM
     bind_one "GUI"    "$GUI_LIB"  "$GUI_PATCH"
     bind_one "VAPI"   "$VAPI_LIB" "$VAPI_PATCH"
     bind_one "Server" "$SRV_BIN"  "$SRV_PATCH"
@@ -448,20 +530,21 @@ EOF
     restart_services
     verify_status
     echo ""
-    echo "=== 修改完成！手机端「实时摄像头」已就绪（重启/断电后自动回归原厂）==="
+    echo "=== 修改完成！（共 ${P_TOTAL} 点已生效，重启/断电后自动回归原厂）==="
 }
 
 # =====================================================================
-# 流程 2：全套还原（卸载 bind 挂载 → 重启服务 → 验证恢复原厂）
+# 流程 2/3：全套还原（循环卸载 bind 挂载 → 重启服务 → 可选清理副本 → 验证恢复原厂）
 # =====================================================================
 run_restore() {
+    _clean="${1:-0}"
     echo ""
     echo ">>> 启动全套还原流程 <<<"
     echo "=== 1/3 卸载 bind 挂载 ==="
     _cnt=0
     for _f in "$GUI_LIB" "$VAPI_LIB" "$SRV_BIN"; do
         if is_mounted "$_f"; then
-            umount -l "$_f"
+            umount_all "$_f"
             echo "  [已卸载] $_f"
             _cnt="$(( _cnt + 1 ))"
         else
@@ -472,6 +555,13 @@ run_restore() {
 
     echo "=== 2/3 重启核心服务恢复原厂库 ==="
     restart_services
+
+    if [ "$_clean" -eq 1 ]; then
+        rm -f "$GUI_PATCH" "$VAPI_PATCH" "$SRV_PATCH"
+        rmdir "$PATCH_DIR" 2>/dev/null || true
+        sync
+        echo "  [已清理] $PATCH_DIR 中的 3 个补丁副本已删除"
+    fi
 
     echo "=== 3/3 验证已回到原厂状态 ==="
     check_one_file "GUI"    "$GUI_LIB"  "$P12_GUI_SIZE"  "$P12_GUI_ORIG_SHA"  "$P12_GUI_PATCH_SHA"
@@ -484,7 +574,7 @@ run_restore() {
 }
 
 # =====================================================================
-# 主入口：直接输入 1 或 2（支持命令行传参或交互菜单）
+# 主入口：直接输入 1、2 或 3（支持命令行传参或交互菜单）
 # =====================================================================
 if [ "$(id -u)" -ne 0 ]; then
     echo "错误: 请使用 root 权限运行（如 sudo sh $0）。" >&2
@@ -496,21 +586,24 @@ init_env
 CHOICE="${1:-}"
 if [ -z "$CHOICE" ]; then
     echo "=========================================="
-    echo "  Tesla MCU3 (2026.2.11) 远程实时摄像头补丁"
+    echo "  Tesla MCU3 (2026.2.11) 无损补丁脚本"
+    echo "  摄像头(15) + 自动换挡VAPI(2) + AP限速(2)"
     echo "  读写引擎: $BYTE_ENGINE | 副本目录: $PATCH_DIR"
     echo "=========================================="
     echo "  1) 启动全套修改流程（校验 → 补丁 → 挂载 → 重启 → 验证）"
-    echo "  2) 启动全套还原流程（卸载 → 重启 → 验证恢复原厂）"
+    echo "  2) 启动全套还原流程（卸载 → 重启 → 验证，保留副本）"
+    echo "  3) 全套还原并清理副本（卸载 → 重启 → 删除副本 → 验证）"
     echo "------------------------------------------"
-    printf '请输入选项 [1/2]: '
+    printf '请输入选项 [1/2/3]: '
     read -r CHOICE || CHOICE=""
 fi
 
 case "$CHOICE" in
     1) run_apply ;;
-    2) run_restore ;;
+    2) run_restore 0 ;;
+    3) run_restore 1 ;;
     *)
-        echo "无效选项: ${CHOICE:-<空>}，请输入 1 或 2。" >&2
+        echo "无效选项: ${CHOICE:-<空>}，请输入 1、2 或 3。" >&2
         exit 1
         ;;
 esac
