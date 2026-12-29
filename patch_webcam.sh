@@ -4,10 +4,12 @@ set -eu
 # Tesla MCU3 (r211 / 2026.2.11 / AMD Ryzen x86-64) P12 远程实时摄像头无损补丁脚本
 # 补丁范围：仅远程实时摄像头（3 文件 15 点，共 67 字节等长替换）
 # 纯 POSIX /bin/sh：不挂载根分区可写、不动 /usr 原件、不改任何 DataValue/ConfigValue
-# 用法：sh patch_webcam.sh        （交互输入 1 修改 / 2 还原 / 3 还原并清理副本）
-#       sh patch_webcam.sh 1      （直接执行全套修改流程）
-#       sh patch_webcam.sh 2      （直接执行全套还原流程，保留副本）
-#       sh patch_webcam.sh 3      （直接执行全套还原并删除副本）
+# 用法：sh patch_webcam.sh              （交互菜单 1 修改 / 2 还原 / 3 还原并清理 / 4 只读体检）
+#       sh patch_webcam.sh 1 | apply    （全套修改流程）
+#       sh patch_webcam.sh 2 | revert   （全套还原流程，保留副本）
+#       sh patch_webcam.sh 3 | clean    （全套还原并删除副本）
+#       sh patch_webcam.sh 4 | status   （纯只读状态体检）
+# 提示：需要纯内存零残留模式可用 PATCH_DIR=/tmp/car-menu sh patch_webcam.sh 1
 
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/tesla/bin:/usr/tesla/UI/bin"
 export PATH
@@ -53,6 +55,7 @@ P12_POINTS='
 BYTE_ENGINE=""
 OD_HAS_SEEK=0
 STAGE_FILES=""
+STAGE_IS_BASELINE=0
 BIND_MOUNTED_LIST=""
 P_TOTAL=0
 P_ORIG=0
@@ -338,8 +341,9 @@ EOF
 }
 
 # 复制到同分区临时新文件（避免原地修改正在被 mmap 挂载的副本）
+# 同时通过全局 STAGE_IS_BASELINE 标记是否源自原厂/纯基线，供补丁后整文件 SHA-256 强校验使用
 prepare_stage() {
-    _src="$1"; _dst="$2"; _stg="$3"
+    _src="$1"; _dst="$2"; _stg="$3"; _orig_sha="$4"; _patch_sha="$5"
     _base="$_src"
     _mode="新建副本"
     if [ -f "$_dst" ]; then
@@ -352,10 +356,68 @@ prepare_stage() {
         _base="$_dst"
         _mode="复用叠加"
     fi
+    _bsha="$(get_file_sha256 "$_base")"
+    STAGE_IS_BASELINE=0
+    if [ -n "$_bsha" ] && { [ "$_bsha" = "$_orig_sha" ] || [ "$_bsha" = "$_patch_sha" ]; }; then
+        STAGE_IS_BASELINE=1
+    fi
     STAGE_FILES="$STAGE_FILES $_stg"
     cp -f "$_base" "$_stg"
     chmod 755 "$_stg"
     echo "  [${_mode} -> 临时文件] $_stg"
+}
+
+verify_staged_sha() {
+    _vs_name="$1"; _vs_stg="$2"; _vs_exp="$3"; _vs_strict="$4"
+    _vs_sha="$(get_file_sha256 "$_vs_stg")"
+    if [ -z "$_vs_sha" ]; then
+        echo "  [提示] $_vs_name 跳过整文件 SHA-256 校验（未找到校验工具）"
+        return 0
+    fi
+    if [ "$_vs_sha" = "$_vs_exp" ]; then
+        printf "  [SHA OK] %-6s 整文件 SHA-256 严格匹配 2026.2.11 补丁基线\n" "$_vs_name"
+    elif [ "$_vs_strict" -eq 1 ]; then
+        echo "错误: $_vs_name 补丁后整文件 SHA-256 不匹配（中止挂载，自动清理临时文件）！" >&2
+        echo "  实际: $_vs_sha" >&2
+        echo "  期望: $_vs_exp" >&2
+        exit 1
+    else
+        printf "  [SHA 叠加] %-6s 整文件 SHA-256=%s (基于已有副本叠加)\n" "$_vs_name" "$_vs_sha"
+    fi
+}
+
+check_diagnostics() {
+    # 1. 内核 xpin 状态（只读）
+    if [ -r /sys/kernel/security/xpin/enforce ]; then
+        IFS= read -r _xpin < /sys/kernel/security/xpin/enforce 2>/dev/null || _xpin=""
+        _xpin="$(trim "$_xpin")"
+        if [ "$_xpin" = "1" ]; then
+            echo "  [警告] 内核 xpin/enforce=1，可能拦截非原厂分区的 bind 可执行文件加载！"
+        else
+            echo "  [xpin 只读] enforce=${_xpin:-<未知>}"
+        fi
+    else
+        echo "  [xpin 只读] 未检测到 xpin/enforce"
+    fi
+
+    # 2. hermes-livestream 推流服务状态（只读）
+    if command -v sv >/dev/null 2>&1; then
+        _hl=""
+        for _d in /etc/service/hermes-livestream /service/hermes-livestream /etc/sv/hermes-livestream; do
+            if [ -e "$_d" ]; then _hl="$_d"; break; fi
+        done
+        if [ -n "$_hl" ]; then
+            _hl_st="$(sv status "$_hl" 2>/dev/null || true)"
+            echo "  [推流服务只读] ${_hl_st:-$_hl 状态未知}"
+            case "$_hl_st" in
+                down:*)
+                    if [ -r /etc/sv/hermes-livestream/run ] && grep -q "is-factory-gated" /etc/sv/hermes-livestream/run 2>/dev/null; then
+                        echo "  [提示] hermes-livestream 当前为 down，且 run 脚本含 is-factory-gated 门控"
+                    fi
+                    ;;
+            esac
+        fi
+    fi
 }
 
 bind_one() {
@@ -384,7 +446,18 @@ bind_one() {
     printf "  [MOUNT OK] %-6s -> %s (%s)\n" "$_bo_name" "$_bo_target" "$(get_mount_opts "$_bo_target")"
 }
 
+all_svcs_running() {
+    for _as_s in $1; do
+        case "$(sv status "$_as_s" 2>/dev/null || true)" in
+            run:*) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
 restart_services() {
+    _rs_expect="${1:-}"
     echo "=== 重启核心服务 (qtcar / qtcar-vehicle / qtcar-carserver) ==="
     if ! command -v sv >/dev/null 2>&1; then
         echo "  [提示] 未找到 sv 命令，请手动重启车机（reboot 或长按方向盘双滚轮）。"
@@ -406,8 +479,28 @@ restart_services() {
         sv restart "$_svc"
         echo "  已重启: $_svc"
     done
-    echo "  等待 5 秒检查服务状态..."
-    sleep 5
+
+    echo "  轮询等待服务就绪（最多 20 秒）..."
+    _i=1
+    while [ "$_i" -le 10 ]; do
+        sleep 2
+        if [ "$_i" -ge 2 ] && all_svcs_running "$_svcs"; then
+            if [ "$_rs_expect" = "expect_true" ] && command -v ldvs >/dev/null 2>&1; then
+                _dv_now="$(ldvs 2>/dev/null | grep "^GUI_mobileCameraAccessEnabled=" | { IFS= read -r _f && printf '%s' "$_f"; } || true)"
+                case "$_dv_now" in
+                    *=true*)
+                        echo "  服务与摄像头状态已就绪（用时 $(( _i * 2 )) 秒）。"
+                        break
+                        ;;
+                esac
+            else
+                echo "  核心服务已全部进入 run 状态（用时 $(( _i * 2 )) 秒）。"
+                break
+            fi
+        fi
+        _i="$(( _i + 1 ))"
+    done
+
     for _svc in $_svcs; do
         sv status "$_svc" || true
     done
@@ -450,10 +543,13 @@ verify_status() {
         _line="$(ldvs 2>/dev/null | grep "^GUI_mobileCameraAccessEnabled=" | { IFS= read -r _f && printf '%s' "$_f"; } || true)"
         echo "  [DataValue 只读] ${_line:-GUI_mobileCameraAccessEnabled=<未读到>}"
     fi
+
+    # 3. 只读诊断 xpin 与 hermes-livestream
+    check_diagnostics
 }
 
 # =====================================================================
-# 流程 1：全套无损修改（校验 → 临时副本打补丁 → 原子替换 → 安全挂载 → 重启验证）
+# 流程 1：全套无损修改（校验 → 临时副本打补丁 → 整文件 SHA 校验 → 原子替换 → 挂载 → 轮询验证）
 # =====================================================================
 run_apply() {
     echo ""
@@ -468,7 +564,7 @@ run_apply() {
        && is_mounted "$GUI_LIB" && is_mounted "$VAPI_LIB" && is_mounted "$SRV_BIN" \
        && ! mount_has_noexec "$GUI_LIB" && ! mount_has_noexec "$VAPI_LIB" && ! mount_has_noexec "$SRV_BIN"; then
         echo "  所有 ${P_TOTAL} 个补丁点与 bind 挂载均已生效，直接执行服务与状态检查。"
-        restart_services
+        restart_services "expect_true"
         verify_status
         echo ""
         echo "=== 完成（已生效）==="
@@ -483,9 +579,9 @@ run_apply() {
     BIND_MOUNTED_LIST=""
     trap 'cleanup_on_abort' EXIT INT TERM
 
-    prepare_stage "$GUI_LIB"  "$GUI_PATCH"  "$GUI_STAGE"
-    prepare_stage "$VAPI_LIB" "$VAPI_PATCH" "$VAPI_STAGE"
-    prepare_stage "$SRV_BIN"  "$SRV_PATCH"  "$SRV_STAGE"
+    prepare_stage "$GUI_LIB"  "$GUI_PATCH"  "$GUI_STAGE"  "$P12_GUI_ORIG_SHA"  "$P12_GUI_PATCH_SHA";  GUI_STRICT="$STAGE_IS_BASELINE"
+    prepare_stage "$VAPI_LIB" "$VAPI_PATCH" "$VAPI_STAGE" "$P12_VAPI_ORIG_SHA" "$P12_VAPI_PATCH_SHA"; VAPI_STRICT="$STAGE_IS_BASELINE"
+    prepare_stage "$SRV_BIN"  "$SRV_PATCH"  "$SRV_STAGE"  "$P12_SRV_ORIG_SHA"  "$P12_SRV_PATCH_SHA";  SRV_STRICT="$STAGE_IS_BASELINE"
 
     while read -r _id _tag _off _orig _patch _sym; do
         [ -n "${_id:-}" ] || continue
@@ -505,7 +601,11 @@ run_apply() {
     done <<EOF
 $P12_POINTS
 EOF
-    echo "  ${P_TOTAL} 个补丁点全部写入临时文件并逐点校验通过，执行原子替换..."
+    echo "  ${P_TOTAL} 个补丁点逐点校验通过，核对整文件 SHA-256..."
+    verify_staged_sha "GUI"    "$GUI_STAGE"  "$P12_GUI_PATCH_SHA"  "$GUI_STRICT"
+    verify_staged_sha "VAPI"   "$VAPI_STAGE" "$P12_VAPI_PATCH_SHA" "$VAPI_STRICT"
+    verify_staged_sha "Server" "$SRV_STAGE"  "$P12_SRV_PATCH_SHA"  "$SRV_STRICT"
+
     mv -f "$GUI_STAGE"  "$GUI_PATCH"
     mv -f "$VAPI_STAGE" "$VAPI_PATCH"
     mv -f "$SRV_STAGE"  "$SRV_PATCH"
@@ -520,7 +620,7 @@ EOF
     sync
 
     echo "=== 4/4 重启服务并验证 ==="
-    restart_services
+    restart_services "expect_true"
     verify_status
     echo ""
     echo "=== 修改完成！手机端「实时摄像头」已就绪（重启/断电后自动回归原厂）==="
@@ -547,7 +647,7 @@ run_restore() {
     sync
 
     echo "=== 2/3 重启核心服务恢复原厂库 ==="
-    restart_services
+    restart_services ""
 
     if [ "$_clean" -eq 1 ]; then
         rm -f "$GUI_PATCH" "$VAPI_PATCH" "$SRV_PATCH"
@@ -567,7 +667,53 @@ run_restore() {
 }
 
 # =====================================================================
-# 主入口：直接输入 1、2 或 3（支持命令行传参或交互菜单）
+# 流程 4：只读状态体检（不做任何修改，不重启服务）
+# =====================================================================
+run_status() {
+    echo ""
+    echo ">>> 只读状态体检（不做任何修改）<<<"
+    echo "=== 1/3 文件基线与 15 点字节状态 ==="
+    check_one_file "GUI"    "$GUI_LIB"  "$P12_GUI_SIZE"  "$P12_GUI_ORIG_SHA"  "$P12_GUI_PATCH_SHA"
+    check_one_file "VAPI"   "$VAPI_LIB" "$P12_VAPI_SIZE" "$P12_VAPI_ORIG_SHA" "$P12_VAPI_PATCH_SHA"
+    check_one_file "Server" "$SRV_BIN"  "$P12_SRV_SIZE"  "$P12_SRV_ORIG_SHA"  "$P12_SRV_PATCH_SHA"
+    inspect_points
+
+    echo "=== 2/3 bind 挂载与副本状态 ==="
+    for _item in "GUI:$GUI_LIB:$GUI_PATCH" "VAPI:$VAPI_LIB:$VAPI_PATCH" "Server:$SRV_BIN:$SRV_PATCH"; do
+        _sn="${_item%%:*}"
+        _sr="${_item#*:}"
+        _st="${_sr%%:*}"
+        _sc="${_sr#*:}"
+        _so="$(get_mount_opts "$_st")"
+        if [ -n "$_so" ]; then
+            printf "  [已挂载] %-6s -> %s (%s)\n" "$_sn" "$_st" "$_so"
+        else
+            printf "  [未挂载] %-6s -> %s\n" "$_sn" "$_st"
+        fi
+        if [ -f "$_sc" ]; then
+            printf "           副本存在: %s (%s B)\n" "$_sc" "$(trim "$(get_file_size "$_sc")")"
+        else
+            printf "           副本不存在: %s\n" "$_sc"
+        fi
+    done
+
+    echo "=== 3/3 服务、内存映射与环境诊断 ==="
+    if command -v sv >/dev/null 2>&1; then
+        for _name in qtcar qtcar-vehicle qtcar-carserver; do
+            if [ -e "/etc/service/$_name" ]; then
+                printf "  [服务] "; sv status "/etc/service/$_name" || true
+            elif [ -e "/service/$_name" ]; then
+                printf "  [服务] "; sv status "/service/$_name" || true
+            fi
+        done
+    fi
+    verify_status
+    echo ""
+    echo "=== 体检完成（未做任何改动）==="
+}
+
+# =====================================================================
+# 主入口：支持 1/2/3/4 及 apply/revert/clean/status
 # =====================================================================
 if [ "$(id -u)" -ne 0 ]; then
     echo "错误: 请使用 root 权限运行（如 sudo sh $0）。" >&2
@@ -582,20 +728,22 @@ if [ -z "$CHOICE" ]; then
     echo "  Tesla MCU3 (2026.2.11) 远程实时摄像头补丁"
     echo "  读写引擎: $BYTE_ENGINE | 副本目录: $PATCH_DIR"
     echo "=========================================="
-    echo "  1) 启动全套修改流程（校验 → 补丁 → 挂载 → 重启 → 验证）"
+    echo "  1) 启动全套修改流程（校验 → 补丁 → 整文件哈希核验 → 挂载 → 重启 → 验证）"
     echo "  2) 启动全套还原流程（卸载 → 重启 → 验证，保留副本）"
     echo "  3) 全套还原并清理副本（卸载 → 重启 → 删除副本 → 验证）"
+    echo "  4) 只读状态体检（查指纹/挂载/映射/推流服务/xpin，不做任何改动）"
     echo "------------------------------------------"
-    printf '请输入选项 [1/2/3]: '
+    printf '请输入选项 [1/2/3/4]: '
     read -r CHOICE || CHOICE=""
 fi
 
 case "$CHOICE" in
-    1) run_apply ;;
-    2) run_restore 0 ;;
-    3) run_restore 1 ;;
+    1|apply)          run_apply ;;
+    2|restore|revert) run_restore 0 ;;
+    3|clean)          run_restore 1 ;;
+    4|status)         run_status ;;
     *)
-        echo "无效选项: ${CHOICE:-<空>}，请输入 1、2 或 3。" >&2
+        echo "无效选项: ${CHOICE:-<空>}，请输入 1、2、3 或 4（或 apply/revert/clean/status）。" >&2
         exit 1
         ;;
 esac
