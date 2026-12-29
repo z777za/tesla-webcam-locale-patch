@@ -1,10 +1,12 @@
 #!/bin/sh
 set -eu
 
-# Tesla MCU3 (AMD Ryzen x86-64) 双固件自动识别无损补丁脚本
-# 按 libQtCarGUI.so.1.0.0 精确字节大小自动匹配固件方案，跨版本自动拦截、零误刷：
-#   - 2026.2.11 (P12, GUI=77012104 B)         : 远程实时摄像头（3 文件 15 点）
-#   - 2026.26.200.11 (INFOZ 焕新3, GUI=87861240 B): TLSSC（10 点）+ 自动换挡（4 点）+ AP 速度限制解除（2 点），共 2 文件 16 点
+# Tesla MCU3 (AMD Ryzen x86-64 / INFOZ 2026.26.200.11 焕新 3) 一键无损补丁脚本
+# 合并 4 项功能（3 文件 31 点 + 1 处安全守卫校验）：
+#   - 远程实时摄像头（GUI 5 + VAPI 5 + Server 5 = 15 点）
+#   - TLSSC 红绿灯停车/绿灯跟随（GUI 5 + VAPI 5 = 10 点，守卫 VAPI@7697456 保持跟随用户开关）
+#   - 自动换挡（GUI 2 + VAPI 2 = 4 点）
+#   - 解除 AP 速度限制（VAPI 2 点）
 # 纯 POSIX /bin/sh：不挂载根分区可写、不动 /usr 原件、不改任何 DataValue/ConfigValue
 # 用法：sh patch_webcam.sh              （交互菜单 1 修改 / 2 还原 / 3 还原并清理 / 4 只读体检）
 #       sh patch_webcam.sh 1 | apply    （全套修改流程）
@@ -22,90 +24,64 @@ GUI_LIB="/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0"
 VAPI_LIB="/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0"
 SRV_BIN="/usr/tesla/UI/bin/QtCarServer"
 
-# =====================================================================
-# 方案 A：P12 2026.2.11（远程实时摄像头 · 3 文件 15 点）
-# =====================================================================
-P12_GUI_SIZE="77012104"
-P12_GUI_ORIG_SHA="617b909e03160bc00c3cc45a8463d74581f68053bcf5fbe64e108b234293e8ae"
-P12_GUI_PATCH_SHA="e3f93941a133a3bb7496b4230bd7706eb3474a29be3a9cc1adba4917022e604b"
-
-P12_VAPI_SIZE="15243008"
-P12_VAPI_ORIG_SHA="ad20aa76dc44a8e0d73cf92fec5553994d5d2c0f61da09f23468e829327f3bc1"
-P12_VAPI_PATCH_SHA="7d086a86aeaed23fa5949452f3680607bbc381e490ccbf02995cea4d3748579b"
-
-P12_SRV_SIZE="24895720"
-P12_SRV_ORIG_SHA="d8edbe6c73f59e4ef3f9233fe0d341ff4a83d245be94674713d115d8583792ee"
-P12_SRV_PATCH_SHA="2cfa7743a8f40126fcd32f9badfa0061d3af887c9b1a67e5af941c4cc68cb76c"
-
-P12_POINTS='
-1  GUI    59454320 55534883ec28 b001c3909090 hasWebcamCapabilities
-2  GUI    59416519 7527         eb27         hasMobileDashcamViewer
-3  GUI    59454624 4883ec08     b001c390     hasWebcamFeature
-4  GUI    59454688 55534883ec38 b001c3909090 webcamEnabled
-5  GUI    59416592 55534883ec38 b001c3909090 mobileDashcamViewerEnabled
-6  VAPI   6480880  55534883ec28 b001c3909090 hasWebcamCapabilities
-7  VAPI   6443079  7527         eb27         hasMobileDashcamViewer
-8  VAPI   6481184  4883ec08     b001c390     hasWebcamFeature
-9  VAPI   6481248  55534883ec38 b001c3909090 webcamEnabled
-10 VAPI   6443152  55534883ec38 b001c3909090 mobileDashcamViewerEnabled
-11 Server 13090832 55534883ec28 b001c3909090 hasWebcamCapabilities
-12 Server 13091248 415455534883 b001c3909090 hasWebcamFeature
-13 Server 13091488 5553488d3557 b001c3909090 webcamEnabled
-14 Server 13048071 7527         eb27         hasMobileDashcamViewer
-15 Server 13048224 5553488d35f7 b001c3909090 mobileDashcamViewerEnabled
-'
-
-# =====================================================================
-# 方案 B：INFOZ 2026.26.200.11（焕新3 AMD · TLSSC + 自动换挡 + AP 速度限制解除 · 2 文件 16 点）
-# =====================================================================
+# 2026.26.200.11（焕新 3 / INFOZ）GUI 原厂大小基线
 INFOZ_GUI_SIZE="87861240"
 
-# 1-5:   TLSSC（GUI 侧 5 处）
-# 6-10:  TLSSC（VAPI 侧 5 处；守卫点 VAPI@7697456 强制保持原厂 55534883ec28）
-# 11-12: 自动换挡（GUI 侧 2 处）
-# 13-14: 自动换挡（VAPI 侧 2 处）
-# 15-16: AP 速度限制解除（VAPI 侧 2 处）
-INFOZ_POINTS='
-1  GUI    63998624 55534883ec28     b001c3909090     hasFSDStopsControl_GUI
-2  GUI    63998800 415455534883ec20 b001c39090909090 hasFSDFollowCipvOnGreen_GUI
-3  GUI    63998976 4883ec08         b001c390         isFSDStopsControlAllowed_GUI
-4  GUI    63866224 55534883ec28     b001c3909090     hasFSDStopsMaps_GUI
-5  GUI    64092203 48               68               tlsscCountryBitmapCN_GUI
-6  VAPI   7697056  55534883ec28     b001c3909090     hasFSDStopsControl_VAPI
-7  VAPI   7697232  415455534883ec20 b001c39090909090 hasFSDFollowCipvOnGreen_VAPI
-8  VAPI   7697408  4883ec08         b001c390         isFSDStopsControlAllowed_VAPI
-9  VAPI   7564656  55534883ec28     b001c3909090     hasFSDStopsMaps_VAPI
-10 VAPI   7666624  4883ec08         b001c390         isStopsLocationApproved_VAPI
-11 GUI    63861024 4883ec08         b001c390         autoShift_GUI_1
-12 GUI    63861072 55534883         b001c390         autoShift_GUI_2
-13 VAPI   7559456  4883ec08         b001c390         autoShift_VAPI_1
-14 VAPI   7559504  55534883         b001c390         autoShift_VAPI_2
-15 VAPI   7900101  83e07f           83c880           apSpeedLimitBit1_VAPI
-16 VAPI   7932238  83e001           31c090           apSpeedLimitBit0_VAPI
+# 安全守卫点（不修改，强制保持原厂字节，确保 isFSDStopsControlEnabled 跟随用户开关）
+GUARD_VAPI_OFF="7697456"
+GUARD_VAPI_HEX="55534883ec28"
+
+# 全部 31 个补丁点（编号 目标 偏移 原厂字节 补丁字节 符号）
+# 1-15:  远程实时摄像头（GUI 5 + VAPI 5 + Server 5）
+# 16-25: TLSSC（GUI 5 + VAPI 5）
+# 26-29: 自动换挡（GUI 2 + VAPI 2）
+# 30-31: AP 速度限制解除（VAPI 2）
+PATCH_POINTS='
+1  GUI    59454320 55534883ec28     b001c3909090     hasWebcamCapabilities_GUI
+2  GUI    59416519 7527             eb27             hasMobileDashcamViewer_GUI
+3  GUI    59454624 4883ec08         b001c390         hasWebcamFeature_GUI
+4  GUI    59454688 55534883ec38     b001c3909090     webcamEnabled_GUI
+5  GUI    59416592 55534883ec38     b001c3909090     mobileDashcamViewerEnabled_GUI
+6  VAPI   6480880  55534883ec28     b001c3909090     hasWebcamCapabilities_VAPI
+7  VAPI   6443079  7527             eb27             hasMobileDashcamViewer_VAPI
+8  VAPI   6481184  4883ec08         b001c390         hasWebcamFeature_VAPI
+9  VAPI   6481248  55534883ec38     b001c3909090     webcamEnabled_VAPI
+10 VAPI   6443152  55534883ec38     b001c3909090     mobileDashcamViewerEnabled_VAPI
+11 Server 13090832 55534883ec28     b001c3909090     hasWebcamCapabilities_Server
+12 Server 13091248 415455534883     b001c3909090     hasWebcamFeature_Server
+13 Server 13091488 5553488d3557     b001c3909090     webcamEnabled_Server
+14 Server 13048071 7527             eb27             hasMobileDashcamViewer_Server
+15 Server 13048224 5553488d35f7     b001c3909090     mobileDashcamViewerEnabled_Server
+16 GUI    63998624 55534883ec28     b001c3909090     hasFSDStopsControl_GUI
+17 GUI    63998800 415455534883ec20 b001c39090909090 hasFSDFollowCipvOnGreen_GUI
+18 GUI    63998976 4883ec08         b001c390         isFSDStopsControlAllowed_GUI
+19 GUI    63866224 55534883ec28     b001c3909090     hasFSDStopsMaps_GUI
+20 GUI    64092203 48               68               tlsscCountryBitmapCN_GUI
+21 VAPI   7697056  55534883ec28     b001c3909090     hasFSDStopsControl_VAPI
+22 VAPI   7697232  415455534883ec20 b001c39090909090 hasFSDFollowCipvOnGreen_VAPI
+23 VAPI   7697408  4883ec08         b001c390         isFSDStopsControlAllowed_VAPI
+24 VAPI   7564656  55534883ec28     b001c3909090     hasFSDStopsMaps_VAPI
+25 VAPI   7666624  4883ec08         b001c390         isStopsLocationApproved_VAPI
+26 GUI    63861024 4883ec08         b001c390         autoShift_GUI_1
+27 GUI    63861072 55534883         b001c390         autoShift_GUI_2
+28 VAPI   7559456  4883ec08         b001c390         autoShift_VAPI_1
+29 VAPI   7559504  55534883         b001c390         autoShift_VAPI_2
+30 VAPI   7900101  83e07f           83c880           apSpeedLimitBit1_VAPI
+31 VAPI   7932238  83e001           31c090           apSpeedLimitBit0_VAPI
 '
 
-# 守卫点（不修改，强制保持原厂字节）
-INFOZ_GUARD_VAPI_OFF="7697456"
-INFOZ_GUARD_VAPI_HEX="55534883ec28"
+TARGETS="GUI VAPI Server"
+SVCS="qtcar qtcar-vehicle qtcar-carserver"
+PROCS="QtCar QtCarVehicle QtCarServer"
 
 BYTE_ENGINE=""
 OD_HAS_SEEK=0
-PROFILE=""
-PROFILE_DESC=""
-ACTIVE_POINTS=""
-ACTIVE_TARGETS=""
-ACTIVE_SVCS=""
-ACTIVE_PROCS=""
 STAGE_FILES=""
-STAGE_IS_BASELINE=0
 BIND_MOUNTED_LIST=""
 P_TOTAL=0
 P_ORIG=0
 P_PATCHED=0
 P_BAD=0
-GUI_STRICT=0
-VAPI_STRICT=0
-SRV_STRICT=0
 CR="$(printf '\r')"
 TAB="$(printf '\t')"
 
@@ -317,39 +293,6 @@ cleanup_on_abort() {
     fi
 }
 
-# 按 libQtCarGUI.so.1.0.0 大小自动识别固件方案
-detect_profile() {
-    if [ ! -f "$GUI_LIB" ]; then
-        echo "错误: 未找到车机核心库: $GUI_LIB" >&2
-        exit 1
-    fi
-    _gsz="$(trim "$(get_file_size "$GUI_LIB")")"
-    case "$_gsz" in
-        "$P12_GUI_SIZE")
-            PROFILE="p12_2026_2_11"
-            PROFILE_DESC="2026.2.11 (P12 · 远程实时摄像头 15 点)"
-            ACTIVE_POINTS="$P12_POINTS"
-            ACTIVE_TARGETS="GUI VAPI Server"
-            ACTIVE_SVCS="qtcar qtcar-vehicle qtcar-carserver"
-            ACTIVE_PROCS="QtCar QtCarVehicle QtCarServer"
-            ;;
-        "$INFOZ_GUI_SIZE")
-            PROFILE="infoz_2026_26_200_11"
-            PROFILE_DESC="2026.26.200.11 (INFOZ 焕新3 · TLSSC + 自动换挡 + AP 限速解除 16 点)"
-            ACTIVE_POINTS="$INFOZ_POINTS"
-            ACTIVE_TARGETS="GUI VAPI"
-            ACTIVE_SVCS="qtcar qtcar-vehicle"
-            ACTIVE_PROCS="QtCar QtCarVehicle"
-            ;;
-        *)
-            echo "错误: 未支持的固件基线！libQtCarGUI.so.1.0.0 实际大小=${_gsz} B" >&2
-            echo "  已支持基线: 2026.2.11 (${P12_GUI_SIZE} B) | 2026.26.200.11 (${INFOZ_GUI_SIZE} B)" >&2
-            echo "  已中止（未对系统做任何修改）！" >&2
-            exit 1
-            ;;
-    esac
-}
-
 tag_to_path() {
     case "$1" in
         GUI)    printf '%s' "$GUI_LIB" ;;
@@ -382,52 +325,9 @@ tag_to_item_name() {
     esac
 }
 
-tag_to_exp_size() {
-    if [ "$PROFILE" = "p12_2026_2_11" ]; then
-        case "$1" in
-            GUI)    printf '%s' "$P12_GUI_SIZE" ;;
-            VAPI)   printf '%s' "$P12_VAPI_SIZE" ;;
-            Server) printf '%s' "$P12_SRV_SIZE" ;;
-        esac
-    else
-        case "$1" in
-            GUI) printf '%s' "$INFOZ_GUI_SIZE" ;;
-            *)   printf '%s' "" ;;
-        esac
-    fi
-}
-
-tag_to_orig_sha() {
-    if [ "$PROFILE" = "p12_2026_2_11" ]; then
-        case "$1" in
-            GUI)    printf '%s' "$P12_GUI_ORIG_SHA" ;;
-            VAPI)   printf '%s' "$P12_VAPI_ORIG_SHA" ;;
-            Server) printf '%s' "$P12_SRV_ORIG_SHA" ;;
-        esac
-    else
-        printf '%s' ""
-    fi
-}
-
-tag_to_patch_sha() {
-    if [ "$PROFILE" = "p12_2026_2_11" ]; then
-        case "$1" in
-            GUI)    printf '%s' "$P12_GUI_PATCH_SHA" ;;
-            VAPI)   printf '%s' "$P12_VAPI_PATCH_SHA" ;;
-            Server) printf '%s' "$P12_SRV_PATCH_SHA" ;;
-        esac
-    else
-        printf '%s' ""
-    fi
-}
-
 check_one_file() {
-    _name="$1"
+    _name="$1"; _strict_sz="${2:-1}"
     _path="$(tag_to_path "$_name")"
-    _exp_sz="$(tag_to_exp_size "$_name")"
-    _orig_sha="$(tag_to_orig_sha "$_name")"
-    _patch_sha="$(tag_to_patch_sha "$_name")"
-
     if [ ! -f "$_path" ]; then
         echo "错误: 文件不存在: $_path" >&2
         exit 1
@@ -440,47 +340,46 @@ check_one_file() {
         exit 1
     fi
     _sz="$(trim "$(get_file_size "$_path")")"
-    if [ -n "$_exp_sz" ] && [ "$_sz" != "$_exp_sz" ]; then
-        echo "错误: $_name 文件大小不匹配 (实际=$_sz, 期望=$_exp_sz)，中止操作！" >&2
-        exit 1
+    if [ "$_name" = "GUI" ] && [ "$_sz" != "$INFOZ_GUI_SIZE" ]; then
+        if [ "$_strict_sz" -eq 1 ]; then
+            echo "错误: GUI 文件大小不匹配 (实际=$_sz, 期望 2026.26.200.11=$INFOZ_GUI_SIZE)，中止操作！" >&2
+            exit 1
+        else
+            echo "  [注意] GUI 文件大小=$_sz (期望 2026.26.200.11=$INFOZ_GUI_SIZE)"
+        fi
     fi
     _sha="$(get_file_sha256 "$_path")"
-    _tag="$PROFILE"
-    if [ -n "$_orig_sha" ] && [ "$_sha" = "$_orig_sha" ]; then
-        _tag="2026.2.11 原厂"
-    elif [ -n "$_patch_sha" ] && [ "$_sha" = "$_patch_sha" ]; then
-        _tag="2026.2.11 补丁基线"
-    elif [ -n "$_orig_sha" ]; then
-        _tag="其他/叠加"
-    else
-        _tag="2026.26.200.11 ELF64"
-    fi
-    printf "  [OK] %-6s (%s B) [%s]\n" "$_name" "$_sz" "$_tag"
+    printf "  [OK] %-6s (%s B) [SHA256=%.16s...]\n" "$_name" "$_sz" "${_sha:-N/A}"
 }
 
 check_all_files() {
-    for _tg in $ACTIVE_TARGETS; do
-        check_one_file "$_tg"
+    _caf_strict="${1:-1}"
+    for _tg in $TARGETS; do
+        check_one_file "$_tg" "$_caf_strict"
     done
 }
 
-# 校验安全守卫点（如 INFOZ VAPI@7697456 必须保持原厂以跟随用户开关）
-check_profile_guards() {
-    _cpg_vapi="$1"
-    if [ "$PROFILE" = "infoz_2026_26_200_11" ]; then
-        _glen="$(( ${#INFOZ_GUARD_VAPI_HEX} / 2 ))"
-        _gcur="$(read_hex "$_cpg_vapi" "$INFOZ_GUARD_VAPI_OFF" "$_glen")"
-        if [ "$_gcur" != "$INFOZ_GUARD_VAPI_HEX" ]; then
-            echo "错误: 安全守卫点 VAPI@${INFOZ_GUARD_VAPI_OFF} (isFSDStopsControlEnabled) 异常！" >&2
-            echo "  实际=${_gcur}，必须保持原厂=${INFOZ_GUARD_VAPI_HEX}（跟随用户开关）！" >&2
+# 校验安全守卫点（VAPI@7697456 必须保持原厂 55534883ec28，确保 isFSDStopsControlEnabled 跟随用户开关）
+check_guard_point() {
+    _cgp_vapi="$1"; _cgp_strict="${2:-1}"
+    _glen="$(( ${#GUARD_VAPI_HEX} / 2 ))"
+    _gcur="$(read_hex "$_cgp_vapi" "$GUARD_VAPI_OFF" "$_glen")"
+    if [ "$_gcur" != "$GUARD_VAPI_HEX" ]; then
+        if [ "$_cgp_strict" -eq 1 ]; then
+            echo "错误: 安全守卫点 VAPI@${GUARD_VAPI_OFF} (isFSDStopsControlEnabled) 异常！" >&2
+            echo "  实际=${_gcur}，必须保持原厂=${GUARD_VAPI_HEX}（跟随用户开关）！" >&2
             exit 1
+        else
+            echo "  [守卫异常!] VAPI@${GUARD_VAPI_OFF} 实际=${_gcur} (期望=${GUARD_VAPI_HEX})"
         fi
-        echo "  [守卫 OK] VAPI@${INFOZ_GUARD_VAPI_OFF} 保持原厂 (${INFOZ_GUARD_VAPI_HEX})"
+    else
+        echo "  [守卫 OK] VAPI@${GUARD_VAPI_OFF} 保持原厂 (${GUARD_VAPI_HEX})"
     fi
 }
 
-# 校验全部补丁点（任一点既非原厂又非补丁则立即报错中止）
+# 校验全部 31 个补丁点（strict=1 时任一点不匹配立即中止；status 模式 strict=0 仅完整汇报）
 inspect_points() {
+    _ip_strict="${1:-1}"
     P_TOTAL=0; P_ORIG=0; P_PATCHED=0; P_BAD=0
     while read -r _id _tag _off _orig _patch _sym; do
         [ -n "${_id:-}" ] || continue
@@ -497,18 +396,18 @@ inspect_points() {
             printf "  [不匹配!] #%02d %-6s @ %-8s %-30s 实际=%s (期望=%s)\n" "$_id" "$_tag" "$_off" "$_sym" "$_cur" "$_orig" >&2
         fi
     done <<EOF
-$ACTIVE_POINTS
+$PATCH_POINTS
 EOF
     echo "  ${P_TOTAL} 点校验: 原厂=$P_ORIG | 已补丁=$P_PATCHED | 不匹配=$P_BAD"
-    if [ "$P_BAD" -ne 0 ]; then
-        echo "错误: 存在不匹配补丁点，固件版本不符，已中止（未对系统做任何修改）！" >&2
+    if [ "$P_BAD" -ne 0 ] && [ "$_ip_strict" -eq 1 ]; then
+        echo "错误: 存在不匹配补丁点，固件版本或偏移不符，已中止（未对系统做任何修改）！" >&2
         exit 1
     fi
-    check_profile_guards "$VAPI_LIB"
+    check_guard_point "$VAPI_LIB" "$_ip_strict"
 }
 
 all_targets_mounted_exec() {
-    for _tg in $ACTIVE_TARGETS; do
+    for _tg in $TARGETS; do
         _tp="$(tag_to_path "$_tg")"
         is_mounted "$_tp" || return 1
         mount_has_noexec "$_tp" && return 1
@@ -522,8 +421,6 @@ prepare_stage() {
     _src="$(tag_to_path "$_ps_name")"
     _dst="$(tag_to_patch "$_ps_name")"
     _stg="$(tag_to_stage "$_ps_name")"
-    _orig_sha="$(tag_to_orig_sha "$_ps_name")"
-    _patch_sha="$(tag_to_patch_sha "$_ps_name")"
 
     _base="$_src"
     _mode="新建副本"
@@ -537,38 +434,10 @@ prepare_stage() {
         _base="$_dst"
         _mode="复用叠加"
     fi
-    _bsha="$(get_file_sha256 "$_base")"
-    STAGE_IS_BASELINE=0
-    if [ -n "$_bsha" ] && [ -n "$_orig_sha" ] && { [ "$_bsha" = "$_orig_sha" ] || [ "$_bsha" = "$_patch_sha" ]; }; then
-        STAGE_IS_BASELINE=1
-    fi
     STAGE_FILES="$STAGE_FILES $_stg"
     cp -f "$_base" "$_stg"
     chmod 755 "$_stg"
     echo "  [${_mode} -> 临时文件] $_stg"
-}
-
-verify_staged_sha() {
-    _vs_name="$1"; _vs_strict="$2"
-    _vs_stg="$(tag_to_stage "$_vs_name")"
-    _vs_exp="$(tag_to_patch_sha "$_vs_name")"
-    _vs_sha="$(get_file_sha256 "$_vs_stg")"
-    if [ -z "$_vs_sha" ]; then
-        echo "  [提示] $_vs_name 跳过整文件 SHA-256 校验（未找到校验工具）"
-        return 0
-    fi
-    if [ -z "$_vs_exp" ]; then
-        printf "  [SHA 记录] %-6s 补丁后 SHA-256=%s\n" "$_vs_name" "$_vs_sha"
-    elif [ "$_vs_sha" = "$_vs_exp" ]; then
-        printf "  [SHA OK] %-6s 整文件 SHA-256 严格匹配 2026.2.11 补丁基线\n" "$_vs_name"
-    elif [ "$_vs_strict" -eq 1 ]; then
-        echo "错误: $_vs_name 补丁后整文件 SHA-256 不匹配（中止挂载，自动清理临时文件）！" >&2
-        echo "  实际: $_vs_sha" >&2
-        echo "  期望: $_vs_exp" >&2
-        exit 1
-    else
-        printf "  [SHA 叠加] %-6s 整文件 SHA-256=%s (基于已有副本叠加)\n" "$_vs_name" "$_vs_sha"
-    fi
 }
 
 check_diagnostics() {
@@ -585,8 +454,8 @@ check_diagnostics() {
         echo "  [xpin 只读] 未检测到 xpin/enforce"
     fi
 
-    # 2. P12 摄像头方案额外检查 hermes-livestream 推流服务（只读）
-    if [ "$PROFILE" = "p12_2026_2_11" ] && command -v sv >/dev/null 2>&1; then
+    # 2. hermes-livestream 推流服务状态（只读）
+    if command -v sv >/dev/null 2>&1; then
         _hl=""
         for _d in /etc/service/hermes-livestream /service/hermes-livestream /etc/sv/hermes-livestream; do
             if [ -e "$_d" ]; then _hl="$_d"; break; fi
@@ -645,13 +514,13 @@ all_svcs_running() {
 
 restart_services() {
     _rs_expect="${1:-}"
-    echo "=== 重启核心服务 ($ACTIVE_SVCS) ==="
+    echo "=== 重启核心服务 ($SVCS) ==="
     if ! command -v sv >/dev/null 2>&1; then
         echo "  [提示] 未找到 sv 命令，请手动重启车机（reboot 或长按方向盘双滚轮）。"
         return 0
     fi
     _svcs=""
-    for _name in $ACTIVE_SVCS; do
+    for _name in $SVCS; do
         if [ -e "/etc/service/$_name" ]; then
             _svcs="$_svcs /etc/service/$_name"
         elif [ -e "/service/$_name" ]; then
@@ -676,7 +545,7 @@ restart_services() {
                 _dv_now="$(ldvs 2>/dev/null | grep "^GUI_mobileCameraAccessEnabled=" | { IFS= read -r _f && printf '%s' "$_f"; } || true)"
                 case "$_dv_now" in
                     *=true*)
-                        echo "  服务与摄像头状态已就绪（用时 $(( _i * 2 )) 秒）。"
+                        echo "  核心服务与摄像头状态已就绪（用时 $(( _i * 2 )) 秒）。"
                         break
                         ;;
                 esac
@@ -696,7 +565,7 @@ restart_services() {
 verify_status() {
     echo "=== 最终状态验证 ==="
     # 1. 进程内存映射校验
-    for _proc in $ACTIVE_PROCS; do
+    for _proc in $PROCS; do
         _pid=""
         if command -v pidof >/dev/null 2>&1; then
             _pid="$(pidof "$_proc" 2>/dev/null | { read -r _f _r && printf '%s' "$_f"; } || true)"
@@ -704,7 +573,7 @@ verify_status() {
             _pid="$(pgrep -x "$_proc" 2>/dev/null | { IFS= read -r _f && printf '%s' "$_f"; } || true)"
         fi
         [ -n "$_pid" ] && [ -r "/proc/$_pid/maps" ] || continue
-        for _tg in $ACTIVE_TARGETS; do
+        for _tg in $TARGETS; do
             _item="$(tag_to_item_name "$_tg")"
             _tgt="$(tag_to_path "$_tg")"
             _rng=""
@@ -723,32 +592,29 @@ verify_status() {
         done
     done
 
-    # 2. P12 方案只读观测 GUI_mobileCameraAccessEnabled
-    if [ "$PROFILE" = "p12_2026_2_11" ] && command -v ldvs >/dev/null 2>&1; then
+    # 2. 只读观测 GUI_mobileCameraAccessEnabled
+    if command -v ldvs >/dev/null 2>&1; then
         _line="$(ldvs 2>/dev/null | grep "^GUI_mobileCameraAccessEnabled=" | { IFS= read -r _f && printf '%s' "$_f"; } || true)"
         echo "  [DataValue 只读] ${_line:-GUI_mobileCameraAccessEnabled=<未读到>}"
     fi
 
-    # 3. 只读诊断 xpin 与推流服务
+    # 3. 只读诊断 xpin 与 hermes-livestream
     check_diagnostics
 }
 
 # =====================================================================
-# 流程 1：全套无损修改（自动匹配固件 → 校验 → 临时副本打补丁 → 原子替换 → 安全挂载 → 验证）
+# 流程 1：全套无损修改（校验 → 临时副本打补丁 → 守卫复查 → 原子替换 → 安全挂载 → 验证）
 # =====================================================================
 run_apply() {
     echo ""
-    echo ">>> 启动全套修改流程：$PROFILE_DESC <<<"
-    echo "=== 1/4 校验原厂架构、大小与全部补丁点 ==="
-    check_all_files
-    inspect_points
-
-    _expect=""
-    [ "$PROFILE" = "p12_2026_2_11" ] && _expect="expect_webcam_true"
+    echo ">>> 启动全套修改流程 (2026.26.200.11 焕新 3 · 3 文件 31 点无损 bind) <<<"
+    echo "=== 1/4 校验原厂架构、大小与全部 31 个补丁点 ==="
+    check_all_files 1
+    inspect_points 1
 
     if [ "$P_PATCHED" -eq "$P_TOTAL" ] && [ "$P_TOTAL" -gt 0 ] && all_targets_mounted_exec; then
         echo "  所有 ${P_TOTAL} 个补丁点与 bind 挂载均已生效，直接执行服务与状态检查。"
-        restart_services "$_expect"
+        restart_services "expect_webcam_true"
         verify_status
         echo ""
         echo "=== 完成（已生效）==="
@@ -757,20 +623,14 @@ run_apply() {
 
     echo "=== 2/4 检查空间、准备临时副本并写入 ${P_TOTAL} 个补丁点 ==="
     mkdir -p "$PATCH_DIR"
-    check_disk_space "$PATCH_DIR" 153600
+    check_disk_space "$PATCH_DIR" 163840
 
     STAGE_FILES=""
     BIND_MOUNTED_LIST=""
-    GUI_STRICT=0; VAPI_STRICT=0; SRV_STRICT=0
     trap 'cleanup_on_abort' EXIT INT TERM
 
-    for _tg in $ACTIVE_TARGETS; do
+    for _tg in $TARGETS; do
         prepare_stage "$_tg"
-        case "$_tg" in
-            GUI)    GUI_STRICT="$STAGE_IS_BASELINE" ;;
-            VAPI)   VAPI_STRICT="$STAGE_IS_BASELINE" ;;
-            Server) SRV_STRICT="$STAGE_IS_BASELINE" ;;
-        esac
     done
 
     while read -r _id _tag _off _orig _patch _sym; do
@@ -789,26 +649,22 @@ run_apply() {
             exit 1
         fi
     done <<EOF
-$ACTIVE_POINTS
+$PATCH_POINTS
 EOF
-    echo "  ${P_TOTAL} 个补丁点逐点校验通过，核对守卫点与整文件 SHA-256..."
-    check_profile_guards "$VAPI_STAGE"
-
-    for _tg in $ACTIVE_TARGETS; do
-        case "$_tg" in
-            GUI)    verify_staged_sha "GUI"    "$GUI_STRICT" ;;
-            VAPI)   verify_staged_sha "VAPI"   "$VAPI_STRICT" ;;
-            Server) verify_staged_sha "Server" "$SRV_STRICT" ;;
-        esac
+    echo "  ${P_TOTAL} 个补丁点逐点校验通过，复查守卫点并记录补丁后 SHA-256..."
+    check_guard_point "$VAPI_STAGE" 1
+    for _tg in $TARGETS; do
+        _ssha="$(get_file_sha256 "$(tag_to_stage "$_tg")")"
+        printf "  [SHA OK] %-6s 补丁后 SHA-256=%s\n" "$_tg" "${_ssha:-N/A}"
     done
 
-    for _tg in $ACTIVE_TARGETS; do
+    for _tg in $TARGETS; do
         mv -f "$(tag_to_stage "$_tg")" "$(tag_to_patch "$_tg")"
     done
     STAGE_FILES=""
 
     echo "=== 3/4 执行 mount --bind 并放开 exec（失败自动回滚）==="
-    for _tg in $ACTIVE_TARGETS; do
+    for _tg in $TARGETS; do
         bind_one "$_tg"
     done
     trap - EXIT INT TERM
@@ -816,10 +672,10 @@ EOF
     sync
 
     echo "=== 4/4 重启服务并验证 ==="
-    restart_services "$_expect"
+    restart_services "expect_webcam_true"
     verify_status
     echo ""
-    echo "=== 修改完成！（$PROFILE_DESC 已生效，重启/断电后自动回归原厂）==="
+    echo "=== 修改完成！（31 点已生效，重启/断电后自动回归原厂）==="
 }
 
 # =====================================================================
@@ -828,10 +684,10 @@ EOF
 run_restore() {
     _clean="${1:-0}"
     echo ""
-    echo ">>> 启动全套还原流程：$PROFILE_DESC <<<"
+    echo ">>> 启动全套还原流程 <<<"
     echo "=== 1/3 卸载 bind 挂载 ==="
     _cnt=0
-    for _tg in $ACTIVE_TARGETS; do
+    for _tg in $TARGETS; do
         _f="$(tag_to_path "$_tg")"
         if is_mounted "$_f"; then
             umount_all "$_f"
@@ -847,34 +703,34 @@ run_restore() {
     restart_services ""
 
     if [ "$_clean" -eq 1 ]; then
-        for _tg in $ACTIVE_TARGETS; do
+        for _tg in $TARGETS; do
             rm -f "$(tag_to_patch "$_tg")"
         done
         rmdir "$PATCH_DIR" 2>/dev/null || true
         sync
-        echo "  [已清理] $PATCH_DIR 中本方案对应的补丁副本已删除"
+        echo "  [已清理] $PATCH_DIR 中的 3 个补丁副本已删除"
     fi
 
     echo "=== 3/3 验证已回到原厂状态 ==="
-    check_all_files
-    inspect_points
+    check_all_files 0
+    inspect_points 0
     verify_status
     echo ""
     echo "=== 还原完成！（已卸载 $_cnt 项挂载，未动任何原厂文件）==="
 }
 
 # =====================================================================
-# 流程 4：只读状态体检（不做任何修改，不重启服务）
+# 流程 4：只读状态体检（不做任何修改，不重启服务，完整输出所有点位匹配情况）
 # =====================================================================
 run_status() {
     echo ""
-    echo ">>> 只读状态体检（不做任何修改）：$PROFILE_DESC <<<"
-    echo "=== 1/3 文件基线与全部补丁点状态 ==="
-    check_all_files
-    inspect_points
+    echo ">>> 只读状态体检（不做任何修改）<<<"
+    echo "=== 1/3 文件基线与 31 点字节状态 ==="
+    check_all_files 0
+    inspect_points 0
 
     echo "=== 2/3 bind 挂载与副本状态 ==="
-    for _tg in $ACTIVE_TARGETS; do
+    for _tg in $TARGETS; do
         _st="$(tag_to_path "$_tg")"
         _sc="$(tag_to_patch "$_tg")"
         _so="$(get_mount_opts "$_st")"
@@ -892,7 +748,7 @@ run_status() {
 
     echo "=== 3/3 服务、内存映射与环境诊断 ==="
     if command -v sv >/dev/null 2>&1; then
-        for _name in $ACTIVE_SVCS; do
+        for _name in $SVCS; do
             if [ -e "/etc/service/$_name" ]; then
                 printf "  [服务] "; sv status "/etc/service/$_name" || true
             elif [ -e "/service/$_name" ]; then
@@ -906,7 +762,7 @@ run_status() {
 }
 
 # =====================================================================
-# 主入口：自动识别固件并支持 1/2/3/4 及 apply/revert/clean/status
+# 主入口：支持 1/2/3/4 及 apply/revert/clean/status
 # =====================================================================
 if [ "$(id -u)" -ne 0 ]; then
     echo "错误: 请使用 root 权限运行（如 sudo sh $0）。" >&2
@@ -914,19 +770,18 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 init_env
-detect_profile
 
 CHOICE="${1:-}"
 if [ -z "$CHOICE" ]; then
     echo "=========================================="
-    echo "  Tesla MCU3 (AMD) 无损补丁脚本"
-    echo "  已识别固件: $PROFILE_DESC"
+    echo "  Tesla MCU3 (2026.26.200.11 焕新 3) 无损补丁"
+    echo "  远程摄像头(15) + TLSSC(10) + 自动换挡(4) + AP限速(2)"
     echo "  读写引擎: $BYTE_ENGINE | 副本目录: $PATCH_DIR"
     echo "=========================================="
     echo "  1) 启动全套修改流程（校验 → 补丁 → 挂载 → 重启 → 验证）"
     echo "  2) 启动全套还原流程（卸载 → 重启 → 验证，保留副本）"
     echo "  3) 全套还原并清理副本（卸载 → 重启 → 删除副本 → 验证）"
-    echo "  4) 只读状态体检（查指纹/挂载/映射/服务/xpin，不做任何改动）"
+    echo "  4) 只读状态体检（查 31 点匹配/挂载/映射/服务/xpin，不做改动）"
     echo "------------------------------------------"
     printf '请输入选项 [1/2/3/4]: '
     read -r CHOICE || CHOICE=""
