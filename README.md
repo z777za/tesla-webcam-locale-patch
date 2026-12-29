@@ -23,17 +23,24 @@ sh /var/tmp/patch_webcam.sh
 
 运行后按提示输入数字即可：
 
-- 输入 **`1`**：一键生效（自动核对原厂文件、打补丁、安全只读挂载并重启车机界面，黑屏重启几秒钟属于正常现象）
+- 输入 **`1`**：一键生效（核对原厂文件 → 打补丁并核对整文件哈希 → 只读挂载 → 重启车机界面并等待就绪，黑屏重启几秒属正常现象）
 - 输入 **`2`**：一键还原成原厂状态（保留副本文件，下次还能直接用）
 - 输入 **`3`**：一键还原并顺便删掉副本文件（释放约 117 MB 空间）
+- 输入 **`4`**：纯只读体检（查看挂载、哈希、进程、推流服务和系统状态，不做任何改动）
 
-也可以直接带数字运行，不用手动选：
+也可以直接带参数运行，不用手动选：
 
 ```sh
-sh /var/tmp/patch_webcam.sh 1   # 直接开启
-sh /var/tmp/patch_webcam.sh 2   # 直接还原
-sh /var/tmp/patch_webcam.sh 3   # 还原并清理文件
+sh /var/tmp/patch_webcam.sh 1        # 直接开启（等价于 apply）
+sh /var/tmp/patch_webcam.sh 2        # 直接还原（等价于 revert）
+sh /var/tmp/patch_webcam.sh 3        # 还原并清理文件（等价于 clean）
+sh /var/tmp/patch_webcam.sh status   # 纯只读体检（等价于 4）
 ```
+
+> **纯内存零残留模式**（不写闪存，重启连副本一起消失）：
+> ```sh
+> PATCH_DIR=/tmp/car-menu sh /var/tmp/patch_webcam.sh 1
+> ```
 
 ---
 
