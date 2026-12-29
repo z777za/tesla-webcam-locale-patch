@@ -2,7 +2,8 @@
 set -eu
 
 # Tesla MCU3 (r211 / 2026.2.11 / AMD Ryzen x86-64) P12 无损补丁脚本
-# 补丁范围：远程实时摄像头（15 点）+ 自动换挡 VAPI 侧（2 点）+ AP 速度限制（2 点），共 19 点
+# 补丁范围：远程实时摄像头（15 点）+ 自动换挡 VAPI 侧（2 点）+ AP 速度限制（2 点）
+#           + 剧场全档位播放与全屏（3 点）+ 个性喇叭 Boombox（9 点），共 31 点
 # 纯 POSIX /bin/sh：不挂载根分区可写、不动 /usr 原件、不改任何 DataValue/ConfigValue
 # 用法：sh patch_webcam.sh        （交互输入 1 修改 / 2 还原 / 3 还原并清理副本）
 #       sh patch_webcam.sh 1      （直接执行全套修改流程）
@@ -31,30 +32,45 @@ P12_SRV_SIZE="24895720"
 P12_SRV_ORIG_SHA="d8edbe6c73f59e4ef3f9233fe0d341ff4a83d245be94674713d115d8583792ee"
 P12_SRV_PATCH_SHA="2cfa7743a8f40126fcd32f9badfa0061d3af887c9b1a67e5af941c4cc68cb76c"
 
-# 全部 19 个补丁点（编号 目标 偏移 原厂字节 补丁字节 符号）
-# 1-15: 远程实时摄像头（GUI/VAPI/Server）
+# 全部 31 个补丁点（编号 目标 偏移 原厂字节 补丁字节 符号）
+# 1-15:  远程实时摄像头（GUI/VAPI/Server）
 # 16-17: 自动换挡（VAPI 侧 2 处，函数体 ret 1）
 # 18-19: AP 速度限制（VAPI 侧 2 处，位恒 1 / 恒 0）
+# 20-21: 剧场可点 + 全档位可播视频（GUI 侧 2 处）
+# 22:    剧场左上角全屏/还原按钮，放开挡内全屏许可（GUI 侧 1 处）
+# 23-31: 个性喇叭 Boombox 去掉挡位/通话限制（GUI 侧 9 处）
 P12_POINTS='
-1  GUI    59454320 55534883ec28 b001c3909090 hasWebcamCapabilities
-2  GUI    59416519 7527         eb27         hasMobileDashcamViewer
-3  GUI    59454624 4883ec08     b001c390     hasWebcamFeature
-4  GUI    59454688 55534883ec38 b001c3909090 webcamEnabled
-5  GUI    59416592 55534883ec38 b001c3909090 mobileDashcamViewerEnabled
-6  VAPI   6480880  55534883ec28 b001c3909090 hasWebcamCapabilities
-7  VAPI   6443079  7527         eb27         hasMobileDashcamViewer
-8  VAPI   6481184  4883ec08     b001c390     hasWebcamFeature
-9  VAPI   6481248  55534883ec38 b001c3909090 webcamEnabled
-10 VAPI   6443152  55534883ec38 b001c3909090 mobileDashcamViewerEnabled
-11 Server 13090832 55534883ec28 b001c3909090 hasWebcamCapabilities
-12 Server 13091248 415455534883 b001c3909090 hasWebcamFeature
-13 Server 13091488 5553488d3557 b001c3909090 webcamEnabled
-14 Server 13048071 7527         eb27         hasMobileDashcamViewer
-15 Server 13048224 5553488d35f7 b001c3909090 mobileDashcamViewerEnabled
-16 VAPI   7559456  4883ec08     b001c390     autoShiftVapi1
-17 VAPI   7559504  55534883     b001c390     autoShiftVapi2
-18 VAPI   7900101  83e07f       83c880       apSpeedLimitBit1
-19 VAPI   7932238  83e001       31c090       apSpeedLimitBit0
+1  GUI    59454320 55534883ec28                 b001c3909090                 hasWebcamCapabilities
+2  GUI    59416519 7527                         eb27                         hasMobileDashcamViewer
+3  GUI    59454624 4883ec08                     b001c390                     hasWebcamFeature
+4  GUI    59454688 55534883ec38                 b001c3909090                 webcamEnabled
+5  GUI    59416592 55534883ec38                 b001c3909090                 mobileDashcamViewerEnabled
+6  VAPI   6480880  55534883ec28                 b001c3909090                 hasWebcamCapabilities
+7  VAPI   6443079  7527                         eb27                         hasMobileDashcamViewer
+8  VAPI   6481184  4883ec08                     b001c390                     hasWebcamFeature
+9  VAPI   6481248  55534883ec38                 b001c3909090                 webcamEnabled
+10 VAPI   6443152  55534883ec38                 b001c3909090                 mobileDashcamViewerEnabled
+11 Server 13090832 55534883ec28                 b001c3909090                 hasWebcamCapabilities
+12 Server 13091248 415455534883                 b001c3909090                 hasWebcamFeature
+13 Server 13091488 5553488d3557                 b001c3909090                 webcamEnabled
+14 Server 13048071 7527                         eb27                         hasMobileDashcamViewer
+15 Server 13048224 5553488d35f7                 b001c3909090                 mobileDashcamViewerEnabled
+16 VAPI   7559456  4883ec08                     b001c390                     autoShiftVapi1
+17 VAPI   7559504  55534883                     b001c390                     autoShiftVapi2
+18 VAPI   7900101  83e07f                       83c880                       apSpeedLimitBit1
+19 VAPI   7932238  83e001                       31c090                       apSpeedLimitBit0
+20 GUI    47288112 415455534883ec2064488b2c2528 b001c39090909090909090909090 theaterAllowed
+21 GUI    53530928 4156534883ec                 b801000000c3                 allowVideoPlaybackInAllGears
+22 GUI    63853440 4156534883ec                 b001c3909090                 fullscreenAppsInGearAllowed
+23 GUI    48202226 e879e655ff                   b801000000                   boomboxAllowed1
+24 GUI    48202363 e8f0e555ff                   b801000000                   boomboxAllowed2
+25 GUI    48202385 e8dae555ff                   b801000000                   boomboxAllowed3
+26 GUI    48202661 e8c6e455ff                   b801000000                   boomboxAllowed4
+27 GUI    48203656 e8e3e055ff                   b801000000                   boomboxAllowed5
+28 GUI    48057770 e8a11a58ff                   31c0909090                   boomboxInCall1
+29 GUI    48058333 e86e1858ff                   31c0909090                   boomboxInCall2
+30 GUI    48058341 7504                         eb59                         boomboxBranch
+31 GUI    48203909 e8e6f155ff                   e8c6f155ff                   boomboxCallTarget
 '
 
 BYTE_ENGINE=""
@@ -464,7 +480,7 @@ verify_status() {
 # =====================================================================
 run_apply() {
     echo ""
-    echo ">>> 启动全套修改流程 (P12 2026.2.11 · 3 文件 19 点无损 bind) <<<"
+    echo ">>> 启动全套修改流程 (P12 · 3 文件 31 点无损 bind) <<<"
     echo "=== 1/4 校验原厂架构、大小与全部补丁点 ==="
     check_one_file "GUI"    "$GUI_LIB"  "$P12_GUI_SIZE"  "$P12_GUI_ORIG_SHA"  "$P12_GUI_PATCH_SHA"
     check_one_file "VAPI"   "$VAPI_LIB" "$P12_VAPI_SIZE" "$P12_VAPI_ORIG_SHA" "$P12_VAPI_PATCH_SHA"
@@ -586,8 +602,8 @@ init_env
 CHOICE="${1:-}"
 if [ -z "$CHOICE" ]; then
     echo "=========================================="
-    echo "  Tesla MCU3 (2026.2.11) 无损补丁脚本"
-    echo "  摄像头(15) + 自动换挡VAPI(2) + AP限速(2)"
+    echo "  Tesla MCU3 无损补丁脚本（共 31 点）"
+    echo "  摄像头 + 自动换挡 + AP限速 + 剧场全档/全屏 + Boombox"
     echo "  读写引擎: $BYTE_ENGINE | 副本目录: $PATCH_DIR"
     echo "=========================================="
     echo "  1) 启动全套修改流程（校验 → 补丁 → 挂载 → 重启 → 验证）"
